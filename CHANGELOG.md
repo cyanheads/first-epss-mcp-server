@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-23 · ⚠️ Breaking
+
+Remove the 65,536-byte success-response budget in favor of caller limits and batch caps, add opt-in usage reports, and fix EPSS CSV header attribution and CVE separator normalization.
+
 ## [0.3.0](changelog/0.3.x/0.3.0.md) — 2026-11-21 · ⚠️ Breaking
 
 Verify model versions for dated EPSS scores and explain conflicting CVSS inputs.
