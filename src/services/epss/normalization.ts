@@ -53,12 +53,26 @@ export function normalizeDate(value?: string): string | undefined {
 export function shiftDate(date: string, days: number): string {
   return new Date(Date.parse(date) + days * 86_400_000).toISOString().slice(0, 10);
 }
-/** Normalize a CVE without repairing it. */
+const UNICODE_DASH_RE = /[\u2010-\u2015\u2212\uFE63\uFF0D]/g;
+const JOIN_CVE_PARTS_RE =
+  /^CVE(?:[^\S\r\n\v\f\u2028\u2029]+(?:[-_][^\S\r\n\v\f\u2028\u2029]*)?|[-_][^\S\r\n\v\f\u2028\u2029]*)([0-9]{4})(?:[^\S\r\n\v\f\u2028\u2029]+(?:[-_][^\S\r\n\v\f\u2028\u2029]*)?|[-_][^\S\r\n\v\f\u2028\u2029]*)([0-9]{4,})$/;
+const INLINE_CVE_PARTS_RE =
+  /(?<=^|[\s,;])CVE(?:[^\S\r\n\v\f\u2028\u2029]+(?:[-\u2010-\u2015\u2212\uFE63\uFF0D_][^\S\r\n\v\f\u2028\u2029]*)?|[-\u2010-\u2015\u2212\uFE63\uFF0D_][^\S\r\n\v\f\u2028\u2029]*)([0-9]{4})(?:[^\S\r\n\v\f\u2028\u2029]+(?:[-\u2010-\u2015\u2212\uFE63\uFF0D_][^\S\r\n\v\f\u2028\u2029]*)?|[-\u2010-\u2015\u2212\uFE63\uFF0D_][^\S\r\n\v\f\u2028\u2029]*)([0-9]{4,})(?=$|[\s,;])/gi;
+
+/** Normalize whitespace, case, dashes and horizontal part separators without repairing incomplete IDs. */
 export function normalizeCve(value: string): string {
   return value
     .trim()
     .toUpperCase()
-    .replace(/[\u2010-\u2015\u2212\uFE63\uFF0D]/g, '-');
+    .replace(UNICODE_DASH_RE, '-')
+    .replace(JOIN_CVE_PARTS_RE, 'CVE-$1-$2');
+}
+/** Split a pasted CVE string while keeping horizontal space/underscore-separated CVE parts together. */
+export function splitCveInput(value: string): string[] {
+  return value
+    .replace(INLINE_CVE_PARTS_RE, 'CVE-$1-$2')
+    .split(/[\s,;]+/)
+    .filter(Boolean);
 }
 /** Recognize canonical identifiers. */
 export function isCve(value: string): boolean {

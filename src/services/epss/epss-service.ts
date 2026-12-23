@@ -44,6 +44,8 @@ const coverageNotice =
   "No requested CVEs were returned by EPSS. Call epss_list_reference with topic='coverage' before interpreting the missing scores.";
 const metadataRecovery =
   "Call epss_list_reference with topic='models' for documented model publishing dates, or retry the same lookup later.";
+const datedMetadataRecovery = (date: string) =>
+  `Call epss_list_reference with topic='models' for documented model publishing dates, or retry with date=${date}.`;
 const pacer = createPacer({
   name: 'first_epss',
   minStartGapMs: 100,
@@ -197,12 +199,9 @@ export class EpssService {
       this.validateDates(candidates, date);
       if (new Set(candidates.map((score) => score.cve)).size !== candidates.length) upstreamShape();
       const { provenance, notices } = await this.attribute(candidates, date, ctx, signal);
-      const matchOffsets: number[] = [];
-      const scores = candidates.filter((score, index) => {
-        const matches = input.year === undefined || score.cve.startsWith(`CVE-${input.year}-`);
-        if (matches) matchOffsets.push(offset + index);
-        return matches;
-      });
+      const scores = candidates.filter(
+        (score) => input.year === undefined || score.cve.startsWith(`CVE-${input.year}-`),
+      );
       const nextOffset = offset + candidates.length;
       const hasMore = nextOffset < envelope.total;
       if (!scores.length) {
@@ -222,7 +221,6 @@ export class EpssService {
           );
       }
       return {
-        matchOffsets,
         scores,
         filters,
         pagination: {
@@ -414,32 +412,89 @@ export class EpssService {
       undefined,
     );
     const headers = new Map<string, HeaderMetadata>();
+    let anchorSourceUrl: string | undefined;
     let anchorIssue: string | undefined;
     if (anchorDate) {
-      const lookups = [{ expectedDate: anchorDate, date: requestedDate ? anchorDate : undefined }];
-      if (earliest) lookups.push({ expectedDate: earliest, date: earliest });
-      const results = await Promise.all(
-        lookups.map(async ({ expectedDate, date }) => {
-          const label = date ? `Dated CSV header for ${date}` : 'Current model-header metadata';
+      type HeaderLookupResult = {
+        expectedDate: string;
+        header?: HeaderMetadata;
+        sourceUrl?: string;
+        issue?: string;
+        recovery?: string;
+      };
+      const lookupDated = async (date: string): Promise<HeaderLookupResult> => {
+        if (date < firstV2Date) return { expectedDate: date };
+        try {
+          const header = await this.headers.get(ctx, signal, date);
+          if (header.scoreDate === date)
+            return { expectedDate: date, header, sourceUrl: modelHeaderUrl(date) };
+          return {
+            expectedDate: date,
+            issue: `The dated CSV header for ${date} does not verify the returned score date.`,
+            recovery: metadataRecovery,
+          };
+        } catch {
+          checkSignal(signal);
+          return {
+            expectedDate: date,
+            issue: `Dated CSV header for ${date} could not be verified.`,
+            recovery: metadataRecovery,
+          };
+        }
+      };
+      const lookupAnchor = async (): Promise<HeaderLookupResult> => {
+        if (requestedDate) return lookupDated(anchorDate);
+        try {
+          const header = await this.headers.get(ctx, signal);
+          if (header.scoreDate === anchorDate)
+            return { expectedDate: anchorDate, header, sourceUrl: modelHeaderUrl() };
+        } catch {
+          checkSignal(signal);
+          return {
+            expectedDate: anchorDate,
+            issue: 'Current model-header metadata could not be verified.',
+            recovery: datedMetadataRecovery(anchorDate),
+          };
+        }
+        if (anchorDate >= firstV2Date) {
           try {
-            const header = await this.headers.get(ctx, signal, date);
-            if (header.scoreDate === expectedDate) return { expectedDate, header };
+            const dated = await this.headers.get(ctx, signal, anchorDate);
+            if (dated.scoreDate === anchorDate)
+              return {
+                expectedDate: anchorDate,
+                header: dated,
+                sourceUrl: modelHeaderUrl(anchorDate),
+              };
             return {
-              expectedDate,
-              issue: date
-                ? `The dated CSV header for ${date} does not verify the returned score date.`
-                : 'The current CSV header does not verify the returned score date.',
+              expectedDate: anchorDate,
+              issue: `The current CSV header and dated CSV header for ${anchorDate} do not verify the returned score date.`,
+              recovery: datedMetadataRecovery(anchorDate),
             };
           } catch {
             checkSignal(signal);
-            return { expectedDate, issue: `${label} could not be verified.` };
+            return {
+              expectedDate: anchorDate,
+              issue: `The current CSV header does not verify the returned score date, and the dated CSV header for ${anchorDate} could not be verified.`,
+              recovery: datedMetadataRecovery(anchorDate),
+            };
           }
-        }),
-      );
-      for (const { expectedDate, header, issue } of results) {
-        if (header) headers.set(expectedDate, header);
+        }
+        return {
+          expectedDate: anchorDate,
+          issue: 'The current CSV header does not verify the returned score date.',
+          recovery: datedMetadataRecovery(anchorDate),
+        };
+      };
+      const lookups: Promise<HeaderLookupResult>[] = [lookupAnchor()];
+      if (earliest) lookups.push(lookupDated(earliest));
+      const results = await Promise.all(lookups);
+      for (const { expectedDate, header, sourceUrl, issue, recovery } of results) {
+        if (header) {
+          headers.set(expectedDate, header);
+          if (expectedDate === anchorDate) anchorSourceUrl = sourceUrl;
+        }
         if (issue) {
-          notices.push(`${issue} ${metadataRecovery}`);
+          notices.push(`${issue} ${recovery ?? metadataRecovery}`);
           if (expectedDate === anchorDate) anchorIssue = issue;
         }
       }
@@ -470,7 +525,7 @@ export class EpssService {
     if (matching?.modelVersionSource === 'csv_header')
       modelMetadata = {
         status: 'verified',
-        sourceUrl: modelHeaderUrl(requestedDate ? matching.date : undefined),
+        sourceUrl: anchorSourceUrl ?? modelHeaderUrl(requestedDate ? matching.date : undefined),
         scoreDate: matching.date,
         ...(matching.modelVersion ? { modelVersion: matching.modelVersion } : {}),
       };

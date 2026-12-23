@@ -73,12 +73,8 @@ export function accountingText(
     batchOffset?: number | undefined;
     nextBatchOffset?: number | undefined;
     returnedCount?: number | undefined;
-    withheldCount?: number | undefined;
-    withheldCves?: string[] | undefined;
-    withheldCvesComplete?: boolean | undefined;
     deferredCount?: number | undefined;
     deferredCvesComplete?: boolean | undefined;
-    budgetLimited?: boolean | undefined;
   },
   tool: string,
 ): string {
@@ -87,10 +83,7 @@ export function accountingText(
     ...(value.batchOffset === undefined
       ? []
       : [
-          `Batch offset: ${value.batchOffset}; returned count: ${value.returnedCount}; withheld count: ${value.withheldCount}; deferred count: ${value.deferredCount}; budget limited: ${value.budgetLimited}.`,
-          `Withheld CVEs complete: ${value.withheldCvesComplete}; deferred CVEs complete: ${value.deferredCvesComplete}.`,
-          '## Already processed but withheld CVEs',
-          ...(value.withheldCves ?? []).map((cve) => `- ${identifierText(cve)}`),
+          `Batch offset: ${value.batchOffset}; returned count: ${value.returnedCount}; deferred count: ${value.deferredCount}; deferred CVEs complete: ${value.deferredCvesComplete}.`,
           ...(value.nextBatchOffset === undefined
             ? []
             : [
@@ -102,8 +95,6 @@ export function accountingText(
     ...value.deferredCves.map((cve) => `- ${identifierText(cve)}`),
     value.deferredCves.length
       ? `Deferred identifiers have not been queried. ${value.batchOffset === undefined ? `Call ${tool} with these deferred CVEs to process the remainder.` : 'Use nextBatchOffset with the original submission to resume.'}`
-      : value.deferredCount
-        ? `Preview omitted; ${value.deferredCount} deferred identifiers have not been queried. Use nextBatchOffset with the original submission to resume.`
-        : 'None.',
+      : 'None.',
   ].join('\n');
 }

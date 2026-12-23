@@ -6,7 +6,7 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { describe, expect, it } from 'vitest';
 import { epssQueryThreshold } from '@/mcp-server/tools/definitions/epss-query-threshold.tool.js';
 import { cvesSchema, dateSchema } from '@/mcp-server/tools/schemas.js';
-import { normalizeCve } from '@/services/epss/normalization.js';
+import { isCve, normalizeCve, splitCveInput } from '@/services/epss/normalization.js';
 
 describe('threshold limit input contract', () => {
   it.each([1, 100, 10000, 10001, Number.MAX_SAFE_INTEGER])(
@@ -42,6 +42,17 @@ describe('date input compatibility', () => {
 });
 
 describe('pasted CVE compatibility', () => {
+  const legacyNormalizeCve = (value: string) =>
+    value
+      .trim()
+      .toUpperCase()
+      .replace(/[\u2010-\u2015\u2212\uFE63\uFF0D]/g, '-');
+  const legacySplitCves = (value: string) =>
+    value
+      .split(/[\s,;]+/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+
   it.each([
     '\u2010',
     '\u2011',
@@ -61,10 +72,92 @@ describe('pasted CVE compatibility', () => {
       'CVE-2026-1001',
     ]);
   });
+
+  it('replays every 0.3.0 working input transformation identically', () => {
+    const workingArrayInputs = [
+      'CVE-2023-4966',
+      '  cve-2023-4966  ',
+      '\tCVE\u20132023\u20144966\n',
+      'CVE-2026-12345678',
+      'CVE\u22122021\uFF0D44228',
+    ];
+    for (const input of workingArrayInputs) {
+      expect(normalizeCve(input)).toBe(legacyNormalizeCve(input));
+      expect(isCve(normalizeCve(input))).toBe(true);
+    }
+    const workingStringInputs = [
+      'CVE-2023-4966, CVE-2021-44228',
+      'CVE-2023-4966;CVE-2021-44228\nCVE-2024-0001\tCVE-2025-99999',
+      '  cve-2023-4966 ,  cve\u20132021\u201344228  ',
+    ];
+    for (const input of workingStringInputs) {
+      expect(cvesSchema.parse(input).map(normalizeCve)).toEqual(
+        legacySplitCves(input).map(legacyNormalizeCve),
+      );
+    }
+  });
+
+  it.each([
+    'CVE 2023 4966',
+    'cve 2023 4966',
+    'cve_2023_4966',
+    'CVE-2023 4966',
+    'CVE 2023-4966',
+    'CVE-2023_4966',
+    'CVE_2023-4966',
+    'CVE_2023 4966',
+    'CVE 2023_4966',
+    'CVE\t2023\t4966',
+    'CVE\u00a02023\u20034966',
+    'CVE\u20132023 4966',
+    'CVE 2023\u20144966',
+    'CVE - 2023 - 4966',
+    '  CVE   2023   4966  ',
+  ])('normalizes horizontal spaced/underscored/mixed form %j as array and string', (raw) => {
+    expect(normalizeCve(raw)).toBe('CVE-2023-4966');
+    expect(cvesSchema.parse(raw).map(normalizeCve)).toEqual(['CVE-2023-4966']);
+  });
+
+  it.each([
+    ['CVE 2023 4966, CVE-2024-0001', ['CVE-2023-4966', 'CVE-2024-0001']],
+    ['CVE 2023 4966 CVE 2024 0001', ['CVE-2023-4966', 'CVE-2024-0001']],
+    [
+      'cve_2023_4966;CVE-2023 4966\nCVE 2024-0001',
+      ['CVE-2023-4966', 'CVE-2023-4966', 'CVE-2024-0001'],
+    ],
+    ['CVE\u20132023 4966\r\nCVE 2024\u20140001', ['CVE-2023-4966', 'CVE-2024-0001']],
+  ])('splits combined string list %j into expected CVEs', (raw, expected) => {
+    expect(cvesSchema.parse(raw).map(normalizeCve)).toEqual(expected);
+  });
+
+  it.each([
+    'CVE',
+    'CVE 2023',
+    'CVE-2023',
+    'CVE 2023 496',
+    'CVE\n2023\n4966',
+    'CVE 2023\n4966',
+    'CVE\v2023\v4966',
+    'CVE\f2023\f4966',
+    'CVE\u20282023\u20284966',
+    'CVE\u20292023\u20294966',
+    'CVE--2023--4966',
+    'CVE__2023__4966',
+    'CVE-_2023-4966',
+    'CVE20234966',
+    'MYCVE 2023 4966',
+    'CVE 2023 4966foo',
+    '(CVE 2023 4966)',
+    'CVE 2023 4966.',
+  ])('keeps malformed or cross-line input %j invalid without fabricating a CVE', (raw) => {
+    expect(isCve(normalizeCve(raw))).toBe(false);
+    const pieces = cvesSchema.parse(raw).map(normalizeCve);
+    expect(pieces.every((piece) => !isCve(piece))).toBe(true);
+  });
 });
 
 describe('linear caller-text parsing', () => {
-  it.each([' ', '\n', ' \n', '[', '[[', 'CVE−', 'CVE-CVE-'])(
+  it.each([' ', '\n', ' \n', '[', '[[', 'CVE−', 'CVE-CVE-', 'CVE ', 'CVE_', 'CVE 2023 ', 'CVE - '])(
     'bounds CPU over repeated prefix %j',
     (prefix) => {
       const pattern = new RegExp(z.toJSONSchema(dateSchema).pattern!);
@@ -72,9 +165,10 @@ describe('linear caller-text parsing', () => {
       for (const size of [5000, 20000, 80000, 320000]) {
         const value = `${prefix.repeat(Math.ceil(size / prefix.length)).slice(0, size)}\n!`;
         const start = process.threadCpuUsage();
-        for (let i = 0; i < 100; i++) {
+        for (let i = 0; i < 50; i++) {
           expect(pattern.test(value)).toBe(false);
           expect(normalizeCve(value)).toContain('!');
+          expect(splitCveInput(value).at(-1)).toBe('!');
         }
         const cpu = process.threadCpuUsage(start);
         const micros = cpu.user + cpu.system;

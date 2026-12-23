@@ -4,7 +4,13 @@
  */
 import type { HandlerContext } from '@cyanheads/mcp-ts-core';
 import { isCve, normalizeCve } from '../../services/epss/index.js';
-import { RESPONSE_BUDGET_IN_BYTES, serializedBytes } from './response-budget.js';
+
+const CONFLICT_DIAGNOSTIC_BUDGET_BYTES = 65536;
+const encoder = new TextEncoder();
+
+function serializedBytes(value: unknown): number {
+  return encoder.encode(JSON.stringify(value)).byteLength;
+}
 
 /** Recovery shared by the declared error and each diagnostic form. */
 export const conflictRecovery =
@@ -62,7 +68,7 @@ export function validateSeverities(
       data: { ...namedFailure.data, requestId: ctx.requestId },
     },
   };
-  if (serializedBytes(namedEnvelope) <= RESPONSE_BUDGET_IN_BYTES) throw namedFailure;
+  if (serializedBytes(namedEnvelope) <= CONFLICT_DIAGNOSTIC_BUDGET_BYTES) throw namedFailure;
 
   const conflictRows = conflictGroups.map(([, values]) => [...values.values()]);
   throw ctx.fail('conflicting_cvss', message, {

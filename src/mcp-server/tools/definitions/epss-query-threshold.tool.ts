@@ -3,15 +3,9 @@
  * @module mcp-server/tools/definitions/epss-query-threshold.tool
  */
 import { type ContentBlock, tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, serializationError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getEpssService, type ThresholdResult } from '../../../services/epss/index.js';
 import { provenanceText, scoresText } from '../format.js';
-import {
-  fittingPrefix,
-  measuredSurfaces,
-  RESPONSE_BUDGET_IN_BYTES,
-  serializedBytes,
-} from '../response-budget.js';
 import {
   dateSchema,
   noticeEnrichment,
@@ -52,7 +46,7 @@ const filterShape = {
 /** Discover one candidate page; exact-year totals remain unknown. */
 export const epssQueryThreshold = tool('epss_query_threshold', {
   description:
-    'Discover CVEs using inclusive EPSS or percentile bounds, CVE year or dataset-addition recency; filters intersect and at least one is required. Omit date when using addedWithinDays. Examine one candidate page in the upstream FIRST order, which is not ranked by EPSS, so the first page does not hold the highest scores. Each serialized response surface fits 65536 UTF-8 bytes; budgetLimited and withheldCount disclose whole matches withheld, with nextOffset at the first withheld match. Year filtering can return an empty page with nextOffset; candidateTotal is a broad-query total, not an exact-year total. Continue with the same filters, applied limit and nextOffset. Use the returned score date except for recency queries, which stay undated and may shift as the live dataset changes.',
+    'Discover CVEs using inclusive EPSS or percentile bounds, CVE year or dataset-addition recency; filters intersect and at least one is required. Omit date when using addedWithinDays. Examine one candidate page in the upstream FIRST order, which is not ranked by EPSS, so the first page does not hold the highest scores. Every matching record from the examined candidate page is returned up to the applied limit (default 100, max 10000). Year filtering can return an empty page with nextOffset; candidateTotal is a broad-query total, not an exact-year total. Continue with the same filters, applied limit and nextOffset (offset + examinedCount). Use the returned score date except for recency queries, which stay undated and may shift as the live dataset changes.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     ...filterShape,
@@ -86,10 +80,7 @@ export const epssQueryThreshold = tool('epss_query_threshold', {
         offset: z.number().int().describe('Candidate offset examined.'),
         limit: z.number().int().describe('Candidate page limit.'),
         examinedCount: z.number().int().describe('Candidates examined before year filtering.'),
-        returnedCount: z
-          .number()
-          .int()
-          .describe('Whole records retained after filtering and response byte budgeting.'),
+        returnedCount: z.number().int().describe('Records retained after filtering.'),
         candidateTotal: z.number().int().describe('Exact broad-query candidate count.'),
         total: z
           .number()
@@ -99,27 +90,12 @@ export const epssQueryThreshold = tool('epss_query_threshold', {
         totalRelation: z.enum(['exact', 'unknown']).describe('Whether total is exact or unknown.'),
         hasMore: z
           .boolean()
-          .describe(
-            'Withheld matches or more candidates exist; not a guarantee of more year matches.',
-          ),
+          .describe('More candidates exist; not a guarantee of more year matches.'),
         nextOffset: z
           .number()
           .int()
           .optional()
-          .describe(
-            'First withheld match candidate position, or next candidate page when no matches were withheld.',
-          ),
-        budgetLimited: z
-          .boolean()
-          .optional()
-          .describe('True when complete matches were withheld to fit the response byte budget.'),
-        withheldCount: z
-          .number()
-          .int()
-          .optional()
-          .describe(
-            'Matches inspected but withheld by the response byte budget; recovered with nextOffset.',
-          ),
+          .describe('Next candidate offset (offset + examinedCount) when hasMore is true.'),
       })
       .describe('Candidate pagination accounting.'),
     provenance: provenanceSchema.describe(
@@ -157,7 +133,7 @@ export const epssQueryThreshold = tool('epss_query_threshold', {
   ],
   async handler(input, ctx) {
     const limit = Math.min(input.limit, 10000);
-    const { notices, matchOffsets, ...result } = await getEpssService().queryThreshold(
+    const { notices, ...result } = await getEpssService().queryThreshold(
       {
         limit,
         offset: input.offset,
@@ -173,65 +149,22 @@ export const epssQueryThreshold = tool('epss_query_threshold', {
     );
     if (input.limit !== limit)
       notices.push(`Requested candidate limit ${input.limit}; applied limit ${limit}.`);
-    const assemble = (count: number) => {
-      const limited = count < result.scores.length;
-      const value = {
-        ...result,
-        scores: result.scores.slice(0, count),
-        pagination: {
-          ...result.pagination,
-          ...(limited
-            ? {
-                returnedCount: count,
-                withheldCount: result.scores.length - count,
-                budgetLimited: true,
-                hasMore: true,
-                // biome-ignore lint/style/noNonNullAssertion: limited means count indexes a withheld match and its parallel candidate offset.
-                nextOffset: matchOffsets[count]!,
-              }
-            : {}),
-        },
-      };
-      const { nextOffset } = value.pagination;
-      const scoreDate = value.provenance.scoreDates[0];
-      const continuation =
-        nextOffset === undefined
-          ? []
-          : [
-              value.filters.addedWithinDays === undefined
-                ? `Call epss_query_threshold with the same filters and limit, date=${scoreDate}, offset=${nextOffset}.`
-                : `Call epss_query_threshold with the same filters, limit=${limit} and offset=${nextOffset}; omit date to keep addedWithinDays active. The live dataset can change between pages.`,
-            ];
-      const notice = [
-        ...notices,
-        ...(limited ? ['Response byte budget reached. Some inspected matches were withheld.'] : []),
-        ...continuation,
-      ].join('\n');
-      const surfaces = measuredSurfaces(value, formatThreshold(value), notice);
-      return {
-        value,
-        notice,
-        fits:
-          serializedBytes(surfaces.content) <= RESPONSE_BUDGET_IN_BYTES &&
-          serializedBytes(surfaces.structuredContent) <= RESPONSE_BUDGET_IN_BYTES,
-      };
-    };
-    let fitted = assemble(result.scores.length);
-    if (!fitted.fits) {
-      const count = fittingPrefix(result.scores.length, (n) => assemble(n).fits);
-      fitted = assemble(count);
-      if (!fitted.fits || (result.scores.length > 0 && count === 0))
-        throw serializationError('A single complete EPSS entry exceeds the response byte budget.');
+    const { nextOffset } = result.pagination;
+    if (nextOffset !== undefined) {
+      const scoreDate = result.provenance.scoreDates[0];
+      notices.push(
+        result.filters.addedWithinDays === undefined
+          ? `Call epss_query_threshold with the same filters and limit, date=${scoreDate}, offset=${nextOffset}.`
+          : `Call epss_query_threshold with the same filters, limit=${limit} and offset=${nextOffset}; omit date to keep addedWithinDays active. The live dataset can change between pages.`,
+      );
     }
-    if (fitted.notice) ctx.enrich.notice(fitted.notice);
-    return fitted.value;
+    if (notices.length) ctx.enrich.notice(notices.join('\n'));
+    return result;
   },
   format: formatThreshold,
 });
 
-function formatThreshold(
-  result: Omit<ThresholdResult, 'notices' | 'matchOffsets'>,
-): ContentBlock[] {
+function formatThreshold(result: Omit<ThresholdResult, 'notices'>): ContentBlock[] {
   const p = result.pagination;
   const f = result.filters;
   return [
@@ -244,8 +177,6 @@ function formatThreshold(
         `year: ${f.year ?? 'unset'}; addedWithinDays: ${f.addedWithinDays ?? 'unset'}; date: ${f.date ?? 'latest available'}; limit: ${f.limit ?? 100}; offset: ${f.offset ?? 0}`,
         '## Candidate pagination',
         `offset: ${p.offset}; limit: ${p.limit}; examinedCount: ${p.examinedCount}; returnedCount: ${p.returnedCount}; candidateTotal: ${p.candidateTotal}; total: ${p.total === null ? 'null' : p.total}; totalRelation: ${p.totalRelation}; hasMore: ${p.hasMore}; nextOffset: ${p.nextOffset ?? 'none'}`,
-        ...(p.budgetLimited !== undefined ? [`budgetLimited: ${p.budgetLimited}`] : []),
-        ...(p.withheldCount !== undefined ? [`withheldCount: ${p.withheldCount}`] : []),
         provenanceText(result.provenance),
       ].join('\n\n'),
     },

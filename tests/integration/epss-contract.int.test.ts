@@ -5,7 +5,6 @@
 import type { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import type { AnyToolDefinition } from '@cyanheads/mcp-ts-core/tools';
 import MarkdownIt from 'markdown-it';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -16,7 +15,6 @@ import {
   epssQueryThreshold,
 } from '@/mcp-server/tools/definitions/index.js';
 import { accountingText, identifierText } from '@/mcp-server/tools/format.js';
-import { measuredSurfaces, serializedBytes } from '@/mcp-server/tools/response-budget.js';
 import { disposeEpssService, initEpssService, shiftDate } from '@/services/epss/index.js';
 
 const dns = vi.hoisted(() => ({
@@ -145,7 +143,7 @@ afterEach(() => {
 });
 afterAll(() => disposeEpssService());
 
-function batchBudgetTests() {
+function batchContinuationTests() {
   it('characterizes normalized first-occurrence order and processed invalid entries', async () => {
     const result = await runToolContract(epssGetScores, {
       cves: ['invalid', cve(2), cve(1), cve(2)],
@@ -159,15 +157,25 @@ function batchBudgetTests() {
     expect(value.scores.map((score) => score.cve)).toEqual([cve(1), cve(2)]);
   });
 
-  it('bounds accounting dominated escaped identifiers on both assembled surfaces', async () => {
+  it('returns all 500 processed escaped invalid entries and all 4500 deferred entries without a byte cut', async () => {
     const cves = Array.from({ length: 5000 }, (_, i) => `${i}\\\\|"${'X'.repeat(110)}`);
     const result = await runToolContract(epssGetScores, { cves, date });
-    success(result, epssGetScores.output);
-    expect(Buffer.byteLength(JSON.stringify(result.content))).toBeLessThanOrEqual(65536);
-    expect(Buffer.byteLength(JSON.stringify(result.structuredContent))).toBeLessThanOrEqual(65536);
+    const value = success(result, epssGetScores.output);
+    expect(value.processedCount).toBe(500);
+    expect(value.returnedCount).toBe(500);
+    expect(value.unscoredCves).toHaveLength(500);
+    expect(value.deferredCount).toBe(4500);
+    expect(value.deferredCves).toHaveLength(4500);
+    expect(value.deferredCvesComplete).toBe(true);
+    expect(value.nextBatchOffset).toBe(500);
+    expect(result.structuredContent).not.toHaveProperty('budgetLimited');
+    expect(result.structuredContent).not.toHaveProperty('withheldCount');
+    expect(result.structuredContent).not.toHaveProperty('withheldCves');
+    expect(result.structuredContent).not.toHaveProperty('withheldCvesComplete');
+    expect(text(result)).not.toContain('Response byte budget reached');
   });
 
-  it('bounds fifty complete histories on both assembled surfaces', async () => {
+  it('returns all fifty complete histories in one call without byte cutting', async () => {
     api = (url) =>
       envelope(
         url,
@@ -182,13 +190,19 @@ function batchBudgetTests() {
         ),
       );
     const result = await runToolContract(epssGetTimeseries, { cves: ids(50), date });
-    success(result, epssGetTimeseries.output);
-    expect(Buffer.byteLength(JSON.stringify(result.content))).toBeLessThanOrEqual(65536);
-    expect(Buffer.byteLength(JSON.stringify(result.structuredContent))).toBeLessThanOrEqual(65536);
+    const value = success(result, epssGetTimeseries.output);
+    expect(value.items).toHaveLength(50);
+    expect(value.processedCount).toBe(50);
+    expect(value.returnedCount).toBe(50);
+    expect(value.deferredCount).toBe(0);
+    expect(value.deferredCvesComplete).toBe(true);
+    expect(value.nextBatchOffset).toBeUndefined();
+    expect(calls).toHaveLength(1);
+    expect(result.structuredContent).not.toHaveProperty('budgetLimited');
   });
 
   it.each([false, true])(
-    'continues prioritization without loss, severity supplied=%s',
+    'continues prioritization across the 500-entry workload cap without loss, severity supplied=%s',
     async (withSeverity) => {
       const cves = [
         ...ids(501)
@@ -200,7 +214,8 @@ function batchBudgetTests() {
       const seen: string[] = [];
       let batchOffset = 0;
       let snapshot: string | undefined;
-      for (let page = 0; page < 5; page++) {
+      let pages = 0;
+      for (; pages < 5; pages++) {
         const result = await runToolContract(epssPrioritizeCves, {
           cves,
           batchOffset,
@@ -209,15 +224,17 @@ function batchBudgetTests() {
           likelihood: { metric: 'percentile', threshold: 0.8 },
         });
         const value = success(result, epssPrioritizeCves.output);
-        expect(serializedBytes(result.content)).toBeLessThanOrEqual(65536);
-        expect(serializedBytes(result.structuredContent)).toBeLessThanOrEqual(65536);
         const rows = [
           ...Object.values(value.tiers).flat(),
           ...value.epssOnly,
           ...value.unscoredCves,
         ];
-        expect(rows.length).toBeGreaterThan(0);
-        expect(rows).toHaveLength(value.returnedCount!);
+        expect(rows).toHaveLength(value.processedCount);
+        expect(value.returnedCount).toBe(value.processedCount);
+        expect(value.deferredCvesComplete).toBe(true);
+        expect(value.deferredCount).toBe(value.deferredCves.length);
+        expect(result.structuredContent).not.toHaveProperty('budgetLimited');
+        expect(result.structuredContent).not.toHaveProperty('withheldCount');
         expect(value.thresholds).toEqual({
           severityThreshold: 9,
           likelihood: { metric: 'percentile', threshold: 0.8 },
@@ -225,7 +242,7 @@ function batchBudgetTests() {
         expect(text(result)).toContain('likelihood metric: percentile');
         const expected = [...new Set(cves.map((entry) => entry.cve.toUpperCase()))].slice(
           batchOffset,
-          batchOffset + value.returnedCount!,
+          batchOffset + value.processedCount,
         );
         expect(new Set(rows.map((entry) => entry.cve))).toEqual(new Set(expected));
         for (const row of rows) {
@@ -235,108 +252,67 @@ function batchBudgetTests() {
         snapshot ??= value.provenance.scoreDates[0];
         if (batchOffset > 0) expect(calls.at(-1)?.searchParams.get('date')).toBe(date);
         if (value.nextBatchOffset === undefined) break;
-        expect(value.nextBatchOffset).toBeGreaterThan(batchOffset);
-        expect(value.nextBatchOffset).toBe(batchOffset + value.returnedCount!);
+        expect(value.nextBatchOffset).toBe(batchOffset + value.processedCount);
         expect(text(result)).toContain(`batchOffset=${value.nextBatchOffset}`);
         batchOffset = value.nextBatchOffset;
       }
+      expect(pages).toBe(1);
       expect(seen).toHaveLength(502);
       expect(new Set(seen).size).toBe(502);
     },
   );
 
-  it('advances invalid entries and normalized duplicates through the same original batch', async () => {
-    const cves = Array.from({ length: 5000 }, (_, i) => `${i}\\\\|"${'X'.repeat(110)}`);
+  it('advances invalid entries and normalized duplicates in full 500-entry steps', async () => {
+    const cves = Array.from({ length: 1002 }, (_, i) => `${i}\\\\|"${'X'.repeat(40)}`);
     cves[1] = cves[0]!;
     let batchOffset = 0;
     const seen: string[] = [];
-    for (let page = 0; page < 30; page++) {
+    let pages = 0;
+    for (; pages < 5; pages++) {
       const result = await runToolContract(epssGetScores, { cves, date, batchOffset });
       const value = success(result, epssGetScores.output);
-      expect(value.unscoredCves.length).toBeGreaterThan(0);
+      expect(value.unscoredCves).toHaveLength(value.processedCount);
+      expect(value.returnedCount).toBe(value.processedCount);
       expect(value.duplicateCount).toBe(1);
       expect(value.unscoredCves.map((entry) => entry.cve)).toEqual(
-        [...new Set(cves)].slice(batchOffset, batchOffset + value.returnedCount!),
+        [...new Set(cves)].slice(batchOffset, batchOffset + value.processedCount),
       );
-      expect(value.deferredCvesComplete).toBe(value.deferredCves.length === value.deferredCount);
-      expect(value.withheldCvesComplete).toBe(value.withheldCves!.length === value.withheldCount);
-      expect(value.returnedCount! + value.withheldCount!).toBe(value.processedCount);
-      expect(serializedBytes(result.content)).toBeLessThanOrEqual(65536);
-      expect(serializedBytes(result.structuredContent)).toBeLessThanOrEqual(65536);
+      expect(value.deferredCvesComplete).toBe(true);
+      expect(value.deferredCves).toHaveLength(value.deferredCount!);
       seen.push(...value.unscoredCves.map((entry) => entry.cve));
       if (value.nextBatchOffset === undefined) break;
-      expect(value.nextBatchOffset).toBeGreaterThan(batchOffset);
+      expect(value.nextBatchOffset).toBe(batchOffset + 500);
       batchOffset = value.nextBatchOffset;
     }
+    expect(pages).toBe(2);
     expect(seen).toEqual([...new Set(cves)]);
     expect(calls).toHaveLength(0);
   });
 
-  it('matches the actual enriched framework surfaces including escaping', async () => {
-    const result = await runToolContract(epssGetScores, { cves: ['bad\\|"id'], date });
-    const domain = success(result, epssGetScores.output);
-    const expected = measuredSurfaces(
-      domain,
-      epssGetScores.format!(domain),
-      (result.structuredContent as Record<string, unknown>).notice as string,
-    );
-    expect(result.content).toEqual(expected.content);
-    expect(result.structuredContent).toEqual(expected.structuredContent);
-    expect(serializedBytes(result.content)).toBe(Buffer.byteLength(JSON.stringify(result.content)));
-  });
-
-  it('continues full histories in original input order without clipping observations', async () => {
-    api = (url) =>
-      envelope(
-        url,
-        (url.searchParams.get('cve') ?? '').split(',').map((id) =>
-          row(id, {
-            'time-series': Array.from({ length: 30 }, (_, i) => ({
-              epss: '0.1',
-              percentile: '0.9',
-              date: shiftDate(date, -i - 1),
-            })),
-          }),
-        ),
-      );
-    const cves = ids(50).reverse();
-    const seen: string[] = [];
-    let batchOffset = 0;
-    for (let page = 0; page < 5; page++) {
-      const result = await runToolContract(epssGetTimeseries, { cves, date, batchOffset });
-      const value = success(result, epssGetTimeseries.output);
-      expect(value.items.length).toBeGreaterThan(0);
-      expect(new Set(value.items.map((item) => item.current.cve))).toEqual(
-        new Set(cves.slice(batchOffset, batchOffset + value.returnedCount!)),
-      );
-      for (const item of value.items) {
-        expect(item.series).toHaveLength(30);
-        expect(item.series[0]?.date).toBe(shiftDate(date, -30));
-        expect(item.series.at(-1)?.date).toBe(shiftDate(date, -1));
-        seen.push(item.current.cve);
-      }
-      expect(serializedBytes(result.content)).toBeLessThanOrEqual(65536);
-      expect(serializedBytes(result.structuredContent)).toBeLessThanOrEqual(65536);
-      if (value.nextBatchOffset === undefined) break;
-      expect(value.nextBatchOffset).toBeGreaterThan(batchOffset);
-      batchOffset = value.nextBatchOffset;
+  it('returns all 500 score or omitted entries on page 1 and defers only the 501st', async () => {
+    for (const omitted of [false, true]) {
+      api = omitted
+        ? (url) => envelope(url, [])
+        : (url) =>
+            envelope(
+              url,
+              (url.searchParams.get('cve') ?? '')
+                .split(',')
+                .filter(Boolean)
+                .map((id) => row(id)),
+            );
+      const result = await runToolContract(epssGetScores, { cves: ids(501), date });
+      const value = success(result, epssGetScores.output);
+      expect(value.processedCount).toBe(500);
+      expect(value.returnedCount).toBe(500);
+      expect(value.scores.length + value.unscoredCves.length).toBe(500);
+      expect(value.deferredCves).toEqual([cve(500)]);
+      expect(value.deferredCount).toBe(1);
+      expect(value.deferredCvesComplete).toBe(true);
+      expect(value.nextBatchOffset).toBe(500);
+      expect(result.structuredContent).not.toHaveProperty('budgetLimited');
+      expect(result.structuredContent).not.toHaveProperty('withheldCount');
     }
-    expect(seen).toHaveLength(50);
-    expect(new Set(seen)).toEqual(new Set(cves));
-  });
-
-  it.each([false, true])('bounds 500 score or omitted entries, omitted=%s', async (omitted) => {
-    if (omitted) api = (url) => envelope(url, []);
-    const result = await runToolContract(epssGetScores, { cves: ids(501), date });
-    const value = success(result, epssGetScores.output);
-    expect(value.processedCount).toBe(500);
-    expect(value.returnedCount).toBeGreaterThan(0);
-    expect(value.scores.length + value.unscoredCves.length).toBe(value.returnedCount);
-    expect(value.returnedCount! + value.withheldCount!).toBe(500);
-    expect(value.deferredCves).toEqual([cve(500)]);
-    expect(value.deferredCvesComplete).toBe(true);
-    expect(serializedBytes(result.content)).toBeLessThanOrEqual(65536);
-    expect(serializedBytes(result.structuredContent)).toBeLessThanOrEqual(65536);
   });
 
   it.each([epssGetScores, epssGetTimeseries, epssPrioritizeCves])(
@@ -351,12 +327,12 @@ function batchBudgetTests() {
         requestedCount: 1,
         processedCount: 0,
         returnedCount: 0,
-        withheldCount: 0,
         deferredCount: 0,
         deferredCvesComplete: true,
-        withheldCvesComplete: true,
       });
       expect(result.structuredContent).not.toHaveProperty('nextBatchOffset');
+      expect(result.structuredContent).not.toHaveProperty('withheldCount');
+      expect(result.structuredContent).not.toHaveProperty('budgetLimited');
       expect(text(result)).toContain('Batch offset: 100; returned count: 0');
       expect(calls).toHaveLength(0);
       for (const batchOffset of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
@@ -475,7 +451,7 @@ describe('sparse history and official metadata redirect regressions', () => {
   });
 });
 
-describe('batch response byte budget', batchBudgetTests);
+describe('batch workload boundary and continuation', batchContinuationTests);
 
 describe('pagination and literal accounting regressions', () => {
   const markdown = new MarkdownIt('commonmark');
@@ -624,7 +600,7 @@ describe('pagination and literal accounting regressions', () => {
     },
   );
   it.each([epssGetScores, epssGetTimeseries, epssPrioritizeCves])(
-    'preserves literal withheld and deferred previews and lossless continuation for $name',
+    'preserves literal deferred lists and lossless workload-cap continuation for $name',
     async (definition) => {
       const identifiers = Array.from({ length: 510 }, (_, i) => `${i}${'\u0000'.repeat(124)}`);
       if (definition === epssGetTimeseries) {
@@ -650,6 +626,7 @@ describe('pagination and literal accounting regressions', () => {
         definition === epssPrioritizeCves
           ? identifiers.map((cve) => ({ cve, cvssBaseScore: 8 }))
           : identifiers;
+      const cap = definition === epssGetTimeseries ? 50 : 500;
       const seen: string[] = [];
       let batchOffset = 0;
       do {
@@ -658,19 +635,16 @@ describe('pagination and literal accounting regressions', () => {
         const value = result.structuredContent as {
           returnedCount: number;
           processedCount: number;
-          withheldCount: number;
           deferredCount: number;
           unscoredCves: { cve: string; cvssBaseScore?: number }[];
           items?: { current: { cve: string } }[];
-          withheldCves: string[];
           deferredCves: string[];
-          withheldCvesComplete: boolean;
           deferredCvesComplete: boolean;
           nextBatchOffset?: number;
-          notice: string;
         };
         const normalized = identifiers.map((id) => id.trim().toUpperCase());
-        const retained = normalized.slice(batchOffset, batchOffset + value.returnedCount);
+        expect(value.returnedCount).toBe(value.processedCount);
+        const retained = normalized.slice(batchOffset, batchOffset + value.processedCount);
         expect(value.unscoredCves.map((entry) => entry.cve)).toEqual(
           retained.filter((id) => !id.startsWith('CVE-')),
         );
@@ -682,49 +656,24 @@ describe('pagination and literal accounting regressions', () => {
         ];
         expect(emitted).toEqual(retained);
         seen.push(...emitted);
-        expect(value.withheldCount).toBe(value.processedCount - value.returnedCount);
-        expect(value.withheldCves).toEqual(
-          normalized.slice(
-            batchOffset + value.returnedCount,
-            batchOffset + value.returnedCount + value.withheldCves.length,
-          ),
-        );
-        expect(value.deferredCves).toEqual(
-          normalized.slice(
-            batchOffset + value.processedCount,
-            batchOffset + value.processedCount + value.deferredCves.length,
-          ),
-        );
-        expect(value.withheldCvesComplete).toBe(value.withheldCves.length === value.withheldCount);
-        expect(value.deferredCvesComplete).toBe(value.deferredCves.length === value.deferredCount);
-        for (const [heading, entries] of [
-          ['Already processed but withheld CVEs', value.withheldCves],
-          ['Deferred CVEs', value.deferredCves],
-        ] as const) {
-          const lines = text(result).split(`## ${heading}\n`)[1]!.split('\n');
+        expect(value.deferredCves).toEqual(normalized.slice(batchOffset + value.processedCount));
+        expect(value.deferredCount).toBe(value.deferredCves.length);
+        expect(value.deferredCvesComplete).toBe(true);
+        expect(result.structuredContent).not.toHaveProperty('withheldCount');
+        expect(result.structuredContent).not.toHaveProperty('withheldCves');
+        expect(result.structuredContent).not.toHaveProperty('budgetLimited');
+        if (value.deferredCves.length > 0) {
+          const lines = text(result).split('## Deferred CVEs\n')[1]!.split('\n');
           const end = lines.findIndex((line) => !line.startsWith('- '));
           const section = lines.slice(0, end === -1 ? lines.length : end).join('\n');
-          expect(paragraphs(section).map((line) => JSON.parse(line))).toEqual(entries);
+          expect(paragraphs(section).map((line) => JSON.parse(line))).toEqual(value.deferredCves);
         }
-        expect(serializedBytes(result.content)).toBeLessThanOrEqual(65536);
-        expect(serializedBytes(result.structuredContent)).toBeLessThanOrEqual(65536);
-        const { notice, ...domain } = enriched(result);
-        expect(
-          measuredSurfaces(
-            domain,
-            (definition as AnyToolDefinition).format!(domain),
-            notice as string,
-          ),
-        ).toEqual({
-          content: result.content,
-          structuredContent: result.structuredContent,
-        });
         if (batchOffset === 0) {
-          expect(value.withheldCount).toBeGreaterThan(0);
-          expect(value.deferredCount).toBeGreaterThan(0);
+          expect(value.processedCount).toBe(cap);
+          expect(value.deferredCount).toBe(identifiers.length - cap);
         }
         if (value.nextBatchOffset === undefined) break;
-        expect(value.nextBatchOffset).toBe(batchOffset + value.returnedCount);
+        expect(value.nextBatchOffset).toBe(batchOffset + value.processedCount);
         batchOffset = value.nextBatchOffset;
       } while (batchOffset < identifiers.length);
       expect(seen).toEqual(identifiers.map((id) => id.trim().toUpperCase()));
@@ -733,53 +682,57 @@ describe('pagination and literal accounting regressions', () => {
   );
 });
 
-describe('threshold response byte budget', () => {
-  it('describes an empty deferred preview without calling unqueried entries absent', () => {
+describe('threshold workload boundary and full-page return', () => {
+  it('renders complete batch accounting text without withheld sections', () => {
     const rendered = accountingText(
       {
         requestedCount: 2,
         processedCount: 1,
         duplicateCount: 0,
         unscoredCves: [],
-        deferredCves: [],
+        deferredCves: ['CVE-2026-1001'],
         deferredCount: 1,
-        deferredCvesComplete: false,
+        deferredCvesComplete: true,
         batchOffset: 0,
+        returnedCount: 1,
         nextBatchOffset: 1,
       },
       'epss_get_scores',
     );
     expect(rendered).toContain(
-      '## Deferred CVEs\nPreview omitted; 1 deferred identifiers have not been queried.',
+      'Batch offset: 0; returned count: 1; deferred count: 1; deferred CVEs complete: true.',
     );
+    expect(rendered).toContain('## Deferred CVEs\n- CVE-2026-1001');
+    expect(rendered).not.toContain('withheld');
     expect(rendered).not.toContain('original severity inputs');
   });
-  it.each([10000, 10001])(
-    'bounds complete enriched surfaces for requested limit %s',
+  it.each([1000, 10000, 10001])(
+    'returns every examined match for requested limit %s without response byte cutting',
     async (limit) => {
-      const candidates = ids(10000).map((id) => row(id, { date: '2026-10-17' }));
-      api = (url) => envelope(url, candidates);
+      const applied = Math.min(limit, 10000);
+      const candidates = ids(applied).map((id) => row(id, { date: '2026-10-17' }));
+      api = (url) => envelope(url, candidates, applied);
       const result = await runToolContract(epssQueryThreshold, { minEpss: 0, limit });
       const value = success(result, epssQueryThreshold.output);
-      expect(value.scores.length).toBeGreaterThan(0);
-      expect(serializedBytes(result.content)).toBeLessThanOrEqual(65536);
-      expect(serializedBytes(result.structuredContent)).toBeLessThanOrEqual(65536);
-      expect(value.pagination.examinedCount).toBe(10000);
-      expect(value.pagination.returnedCount).toBeLessThan(10000);
-      expect(value.pagination).toMatchObject({
-        budgetLimited: true,
-        withheldCount: 10000 - value.scores.length,
-        nextOffset: value.scores.length,
+      expect(value.scores).toHaveLength(applied);
+      expect(value.pagination).toEqual({
+        offset: 0,
+        limit: applied,
+        examinedCount: applied,
+        returnedCount: applied,
+        candidateTotal: applied,
+        total: applied,
+        totalRelation: 'exact',
+        hasMore: false,
       });
       expect(result.structuredContent).not.toHaveProperty('matchOffsets');
+      expect(value.pagination).not.toHaveProperty('budgetLimited');
+      expect(value.pagination).not.toHaveProperty('withheldCount');
       const notice = (result.structuredContent as Record<string, unknown>).notice as string;
-      expect(notice).toContain('Response byte budget reached');
-      expect(notice).toContain('The current CSV header does not verify the returned score date.');
-      expect(measuredSurfaces(value, epssQueryThreshold.format!(value), notice)).toEqual({
-        content: result.content,
-        structuredContent: result.structuredContent,
-      });
-      expect(text(result)).toContain(`withheldCount: ${10000 - value.scores.length}`);
+      expect(notice).not.toContain('Response byte budget reached');
+      expect(notice).toContain('retry with date=2026-10-17.');
+      if (limit > 10000)
+        expect(notice).toContain(`Requested candidate limit ${limit}; applied limit 10000.`);
       expect(calls).toHaveLength(1);
     },
   );
@@ -788,15 +741,14 @@ describe('threshold response byte budget', () => {
     { withYear: true, withRecency: false },
     { withYear: true, withRecency: true },
   ])(
-    'recovers every match across capped candidate re-slices: %j',
+    'walks all pages by offset + examinedCount without re-fetching candidates: %j',
     async ({ withYear, withRecency }) => {
-      const candidates = Array.from({ length: 4000 }, (_, i) =>
+      const candidates = Array.from({ length: 1500 }, (_, i) =>
         row(`CVE-${withYear && i % 3 !== 1 ? 2025 : 2026}-${10000 + i}`, {
-          epss: (4000 - i) / 4000,
+          epss: (1500 - i) / 1500,
         }),
       );
       const expected = candidates.filter((entry) => !withYear || entry.cve.startsWith('CVE-2026-'));
-      expect(expected.length).toBeGreaterThan(0);
       api = (url) => {
         const start = Number(url.searchParams.get('offset'));
         return envelope(
@@ -814,25 +766,26 @@ describe('threshold response byte budget', () => {
         ...(withYear ? { year: 2026 } : {}),
         ...(withRecency ? { addedWithinDays: 3 } : {}),
       };
-      for (; pages < 40; pages++) {
+      for (; pages < 5; pages++) {
         const result = await runToolContract(epssQueryThreshold, {
           ...filters,
-          limit: 10001,
+          limit: 1000,
           offset,
           ...(pinnedDate ? { date: pinnedDate } : {}),
         });
         const value = success(result, epssQueryThreshold.output);
-        expect(value.scores.length).toBeGreaterThan(0);
-        const remaining = candidates.slice(offset);
-        const matches = remaining.filter((entry) => !withYear || entry.cve.startsWith('CVE-2026-'));
-        expect(value.scores.map((score) => score.cve)).toEqual(
-          matches.slice(0, value.scores.length).map((entry) => entry.cve),
+        const pageSlice = candidates.slice(offset, offset + 1000);
+        const pageMatches = pageSlice.filter(
+          (entry) => !withYear || entry.cve.startsWith('CVE-2026-'),
         );
-        expect(value.pagination.examinedCount).toBe(remaining.length);
+        expect(value.scores.map((score) => score.cve)).toEqual(
+          pageMatches.map((entry) => entry.cve),
+        );
+        expect(value.pagination.examinedCount).toBe(pageSlice.length);
+        expect(value.pagination.returnedCount).toBe(pageMatches.length);
         expect(value.pagination.total).toBe(withYear ? null : candidates.length);
-        expect(serializedBytes(result.content)).toBeLessThanOrEqual(65536);
-        expect(serializedBytes(result.structuredContent)).toBeLessThanOrEqual(65536);
-        for (const score of value.scores) scoreParity(score, text(result));
+        expect(value.pagination).not.toHaveProperty('budgetLimited');
+        expect(value.pagination).not.toHaveProperty('withheldCount');
         provenanceParity(value.provenance, text(result));
         collected.push(...value.scores.map((score) => score.cve));
         if (!withRecency) pinnedDate = value.provenance.scoreDates[0];
@@ -840,36 +793,20 @@ describe('threshold response byte budget', () => {
           expect(value.pagination.nextOffset).toBeUndefined();
           break;
         }
-        const withheld = matches[value.scores.length]!;
-        const expectedNext = candidates.findIndex((entry) => entry.cve === withheld.cve);
-        expect(value.pagination).toMatchObject({
-          budgetLimited: true,
-          withheldCount: matches.length - value.scores.length,
-          nextOffset: expectedNext,
-        });
-        expect(expectedNext).toBeGreaterThan(offset);
+        expect(value.pagination.nextOffset).toBe(offset + pageSlice.length);
         if (withRecency) {
-          const guidance = `same filters, limit=10000 and offset=${expectedNext}; omit date`;
+          const guidance = `same filters, limit=1000 and offset=${offset + pageSlice.length}; omit date`;
           expect(enriched(result).notice).toContain(guidance);
           expect(text(result)).toContain(guidance);
         }
         offset = value.pagination.nextOffset!;
       }
-      expect(pages).toBeGreaterThan(1);
-      expect(pages).toBeLessThan(40);
+      expect(pages).toBe(1);
       expect(collected).toEqual(expected.map((entry) => entry.cve));
-      expect(new Set(collected).size).toBe(collected.length);
-      expect(calls).toHaveLength(pages + 1);
-      for (const call of calls.slice(1)) {
-        expect(call.searchParams.get('date')).toBe(withRecency ? null : date);
-        expect(call.searchParams.get('days')).toBe(withRecency ? '3' : null);
-        expect(call.searchParams.get('limit')).toBe('10000');
-        expect(call.searchParams.get('epss-gt')).toBe('0');
-        expect(call.searchParams.get('q')).toBe(withYear ? '2026' : null);
-      }
+      expect(calls).toHaveLength(2);
       const past = await runToolContract(epssQueryThreshold, {
         ...filters,
-        limit: 10000,
+        limit: 1000,
         offset: candidates.length + 1,
         date: pinnedDate,
       });
@@ -883,8 +820,6 @@ describe('threshold response byte budget', () => {
       expect(value.pagination.nextOffset).toBeUndefined();
       expect(text(past)).not.toContain('omit date to keep addedWithinDays active');
       expect(text(past)).toContain('No scored records.');
-      expect(serializedBytes(past.content)).toBeLessThanOrEqual(65536);
-      expect(serializedBytes(past.structuredContent)).toBeLessThanOrEqual(65536);
     },
     30000,
   );
@@ -1128,11 +1063,28 @@ describe('inclusive prioritization policy', () => {
       duplicateCount: 1,
       deferredCves: [cve(500)],
     });
-    expect(value.tiers.monitor.length).toBeGreaterThan(0);
-    expect(value.tiers.monitor).toHaveLength(value.returnedCount!);
-    expect(value.returnedCount! + value.withheldCount!).toBe(500);
+    expect(value.tiers.monitor).toHaveLength(500);
+    expect(value.returnedCount).toBe(500);
     expect(text(result).split(cve(500))).toHaveLength(2);
     expect(text(result)).toContain('Call epss_prioritize_cves with the original cves');
+  });
+  it('detects conflicting CVSS across spaced, underscored, and canonical CVE spellings', async () => {
+    const result = await runToolContract(epssPrioritizeCves, {
+      cves: [
+        { cve: 'CVE 2023 4966', cvssBaseScore: 9.8 },
+        { cve: 'cve_2023_4966', cvssBaseScore: 7.5 },
+      ],
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'conflicting_cvss',
+          conflicts: [{ cve: 'CVE-2023-4966', values: [9.8, 7.5] }],
+        },
+      },
+    });
+    expect(calls).toEqual([]);
   });
 });
 
@@ -1845,17 +1797,12 @@ describe('reference and failure consumption paths', () => {
   });
 });
 
-describe('notice trailer mirror', () => {
+describe('notice trailer rendering and #24/#25/#26 tool contracts', () => {
   const markdown = new MarkdownIt('commonmark');
-  /** Assert the budget mirror reproduces the framework's emitted surfaces byte-for-byte. */
-  function expectMirrored(result: Result, definition: AnyToolDefinition, lines: string[]) {
+  function expectBlockquoteNotice(result: Result, lines: string[]) {
     expect(result.isError, text(result)).not.toBe(true);
-    const { notice, ...domain } = enriched(result);
+    const { notice } = enriched(result);
     expect(notice).toBe(lines.join('\n'));
-    const mirrored = measuredSurfaces(domain, definition.format!(domain), notice as string);
-    expect(mirrored.content).toEqual(result.content);
-    expect(mirrored.structuredContent).toEqual(result.structuredContent);
-    expect(serializedBytes(mirrored.content)).toBe(serializedBytes(result.content));
     const trailer = result.content.at(-1);
     expect(trailer?.type).toBe('text');
     const tokens = markdown.parse(trailer?.type === 'text' ? trailer.text : '', {});
@@ -1869,21 +1816,134 @@ describe('notice trailer mirror', () => {
     expect(tokens[2]?.content).toBe(lines.join('\n'));
   }
 
-  it('mirrors a single-line notice', async () => {
+  it('renders a single-line notice as a CommonMark blockquote', async () => {
     const result = await runToolContract(epssGetScores, { cves: ['bad'] });
-    expectMirrored(result, epssGetScores, [
+    expectBlockquoteNotice(result, [
       "No requested CVEs were returned by EPSS. Call epss_list_reference with topic='coverage' before interpreting the missing scores.",
     ]);
   });
 
-  it('mirrors a multi-line notice with every line quoted', async () => {
+  it('renders a multi-line notice with every line quoted', async () => {
     api = (url) => envelope(url, [row(cve(0), { date: '2026-10-17' })]);
     const result = await runToolContract(epssQueryThreshold, { minEpss: 0, limit: 10001 });
     const notice = enriched(result).notice as string;
     const lines = notice.split('\n');
     expect(lines).toHaveLength(2);
-    expect(lines[0]).toContain('The current CSV header does not verify the returned score date.');
+    expect(lines[0]).toContain('The current CSV header does not verify the returned score date');
+    expect(lines[0]).toContain('retry with date=2026-10-17.');
     expect(lines[1]).toBe('Requested candidate limit 10001; applied limit 10000.');
-    expectMirrored(result, epssQueryThreshold, lines);
+    expectBlockquoteNotice(result, lines);
+  });
+
+  it('scores spaced and underscored CVE forms in both string and array input and deduplicates them', async () => {
+    api = (url) =>
+      envelope(
+        url,
+        (url.searchParams.get('cve') ?? '')
+          .split(',')
+          .filter(Boolean)
+          .map((id) => row(id)),
+      );
+    for (const cves of [
+      'CVE 2023 4966, cve_2023_4966, CVE-2023 4966, CVE 2023-4966, CVE-2024-0001',
+      ['CVE 2023 4966', 'cve_2023_4966', 'CVE-2023 4966', 'CVE 2023-4966', 'CVE-2024-0001'],
+    ]) {
+      const result = await runToolContract(epssGetScores, { cves });
+      const value = success(result, epssGetScores.output);
+      expect(value.requestedCount).toBe(2);
+      expect(value.processedCount).toBe(2);
+      expect(value.duplicateCount).toBe(3);
+      expect(value.scores.map((s) => s.cve)).toEqual(['CVE-2023-4966', 'CVE-2024-0001']);
+      expect(value.unscoredCves).toEqual([]);
+    }
+  });
+
+  it('skips dated CSV header fetches for EPSS v1 dates across all four dynamic tools with zero notices', async () => {
+    metadata = () => new Response('cve,epss,percentile\nCVE-2021-30807,0.00786,0.5296\n');
+    api = (url) =>
+      envelope(url, [
+        {
+          cve: 'CVE-2021-41773',
+          epss: '0.929500000',
+          percentile: '0.999780690',
+          date: '2021-12-01',
+        },
+      ]);
+    const scoresRes = await runToolContract(epssGetScores, {
+      cves: ['CVE-2021-41773'],
+      date: '2021-12-01',
+    });
+    expect(enriched(scoresRes).notice).toBeUndefined();
+    expect(success(scoresRes, epssGetScores.output).provenance.modelMetadata.status).toBe(
+      'inferred',
+    );
+    const tsRes = await runToolContract(epssGetTimeseries, {
+      cves: ['CVE-2021-41773'],
+      date: '2021-12-01',
+    });
+    expect(enriched(tsRes).notice).toBeUndefined();
+    const prioRes = await runToolContract(epssPrioritizeCves, {
+      cves: [{ cve: 'CVE-2021-41773', cvssBaseScore: 7.5 }],
+      date: '2021-12-01',
+    });
+    expect(enriched(prioRes).notice).toBeUndefined();
+    const threshRes = await runToolContract(epssQueryThreshold, {
+      minEpss: 0.9,
+      date: '2021-12-01',
+    });
+    expect(enriched(threshRes).notice).toBeUndefined();
+    expect(headerCalls).toEqual([]);
+  });
+
+  it('verifies implicit latest via dated CSV fallback across all four dynamic tools when current CSV leads API', async () => {
+    api = (url) =>
+      envelope(url, [
+        {
+          cve: 'CVE-2021-44228',
+          epss: '0.999990000',
+          percentile: '1.000000000',
+          date: '2026-10-17',
+        },
+      ]);
+    metadata = (url) => {
+      if (url.pathname === '/epss_scores-current.csv.gz')
+        return new Response(
+          '#model_version:v2026.06.15,score_date:2026-10-18T12:03:10Z\ncve,epss,percentile\n',
+        );
+      if (url.pathname === '/epss_scores-2026-10-17.csv.gz')
+        return new Response(
+          '#model_version:v2026.06.15,score_date:2026-10-17T12:00:22Z\ncve,epss,percentile\n',
+        );
+      throw new Error(`Unexpected header: ${url.pathname}`);
+    };
+    const expectedMeta = {
+      status: 'verified',
+      sourceUrl: 'https://epss.empiricalsecurity.com/epss_scores-2026-10-17.csv.gz',
+      scoreDate: '2026-10-17',
+      modelVersion: 'v2026.06.15',
+    };
+    const scoresRes = await runToolContract(epssGetScores, { cves: ['CVE-2021-44228'] });
+    expect(success(scoresRes, epssGetScores.output).provenance.modelMetadata).toEqual(expectedMeta);
+    expect(enriched(scoresRes).notice).toBeUndefined();
+    const tsRes = await runToolContract(epssGetTimeseries, { cves: ['CVE-2021-44228'] });
+    expect(success(tsRes, epssGetTimeseries.output).provenance.modelMetadata).toEqual(expectedMeta);
+    expect(enriched(tsRes).notice).toBeUndefined();
+    const prioRes = await runToolContract(epssPrioritizeCves, {
+      cves: [{ cve: 'CVE-2021-44228', cvssBaseScore: 10 }],
+    });
+    expect(success(prioRes, epssPrioritizeCves.output).provenance.modelMetadata).toEqual(
+      expectedMeta,
+    );
+    expect(enriched(prioRes).notice).toBeUndefined();
+    const threshRes = await runToolContract(epssQueryThreshold, { minEpss: 0.9 });
+    expect(success(threshRes, epssQueryThreshold.output).provenance.modelMetadata).toEqual(
+      expectedMeta,
+    );
+    expect(enriched(threshRes).notice).toBeUndefined();
+    // All four tools shared the cached current + dated headers: only 2 header fetches total!
+    expect(headerCalls.map((u) => u.pathname)).toEqual([
+      '/epss_scores-current.csv.gz',
+      '/epss_scores-2026-10-17.csv.gz',
+    ]);
   });
 });

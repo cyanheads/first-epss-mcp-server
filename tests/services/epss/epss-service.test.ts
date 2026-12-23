@@ -621,7 +621,8 @@ describe('bounded model metadata', () => {
     const result = await new domain.EpssService().getScores({ cves: ids(1) }, createMockContext());
     expect(result.scores[0]?.modelVersionSource).toBe('unavailable');
     expect(result.provenance.modelMetadata.status).toBe('unavailable');
-    expect(result.notices.join(' ')).toContain('does not verify');
+    expect(result.notices.join(' ')).toContain('do not verify');
+    expect(result.notices.join(' ')).toContain('retry with date=2026-10-18.');
   });
   it('follows a same-allowlist redirect through real status handling', async () => {
     metadata = () =>
@@ -843,18 +844,203 @@ describe('bounded model metadata', () => {
     expect(result.provenance.modelMetadata.status).toBe('unavailable');
     expect(result.notices.join(' ')).toContain('could not be verified');
   });
-  it('does not invent a version string for inferred EPSS v1', async () => {
-    api = (url) => envelope(url, [row(undefined, { date: '2021-04-14' })]);
-    const result = await new domain.EpssService().getScores(
-      { cves: ids(1), date: '2021-04-14' },
+  it('does not invent a version string or fetch a header for EPSS v1 dates', async () => {
+    // Live-captured EPSS v1 CSV shape: no #model_version comment line.
+    metadata = () =>
+      new Response('cve,epss,percentile\nCVE-2021-30807,0.00786,0.5296325919810104\n');
+    for (const v1Date of ['2021-04-14', '2021-12-01', '2022-02-03']) {
+      api = (url) =>
+        envelope(url, [
+          {
+            cve: 'CVE-2021-41773',
+            epss: '0.929500000',
+            percentile: '0.999780690',
+            date: v1Date,
+          },
+        ]);
+      const result = await new domain.EpssService().getScores(
+        { cves: ['CVE-2021-41773'], date: v1Date },
+        createMockContext(),
+      );
+      expect(result.provenance.modelMetadata).toMatchObject({
+        status: 'inferred',
+        scoreDate: v1Date,
+      });
+      expect(result.provenance.modelMetadata.explanation).not.toContain('could not be verified');
+      expect(result.scores[0]?.modelVersionSource).toBe('published_schedule');
+      expect(result.scores[0]?.modelVersion).toBeUndefined();
+      expect(result.provenance.modelMetadata.modelVersion).toBeUndefined();
+      expect(result.notices).toEqual([]);
+    }
+    expect(headerCalls).toBe(0);
+  });
+
+  it('fetches the dated CSV header on the first v2 date (2022-02-04) and skips v1 earliest in timeseries', async () => {
+    // Live-captured first v2 header and 2022-02-20 timeseries crossing into v1 (2022-01-21).
+    const requestedUrls: string[] = [];
+    metadata = (_init, url) => {
+      requestedUrls.push(url.pathname);
+      if (url.pathname === '/epss_scores-2022-02-04.csv.gz')
+        return new Response(
+          '#model_version:v2022.01.01,score_date:2022-02-04T00:00:00+0000\ncve,epss,percentile\n',
+        );
+      if (url.pathname === '/epss_scores-2022-02-20.csv.gz')
+        return new Response(
+          '#model_version:v2022.01.01,score_date:2022-02-20T00:00:00+0000\ncve,epss,percentile\n',
+        );
+      throw new Error(`Unexpected header fetch: ${url.pathname}`);
+    };
+    const service = new domain.EpssService();
+    api = (url) => envelope(url, [row('CVE-2021-44228', { date: '2022-02-04' })]);
+    const v2Day = await service.getScores(
+      { cves: ['CVE-2021-44228'], date: '2022-02-04' },
       createMockContext(),
     );
-    expect(result.provenance.modelMetadata).toMatchObject({
-      status: 'inferred',
-      scoreDate: '2021-04-14',
+    expect(v2Day.provenance.modelMetadata).toMatchObject({
+      status: 'verified',
+      modelVersion: 'v2022.01.01',
+      scoreDate: '2022-02-04',
+      sourceUrl: 'https://epss.empiricalsecurity.com/epss_scores-2022-02-04.csv.gz',
     });
-    expect(result.scores[0]?.modelVersionSource).toBe('published_schedule');
-    expect(result.scores[0]?.modelVersion).toBeUndefined();
-    expect(result.provenance.modelMetadata.modelVersion).toBeUndefined();
+    expect(v2Day.notices).toEqual([]);
+
+    api = (url) =>
+      envelope(url, [
+        {
+          cve: 'CVE-2021-44228',
+          epss: '0.944020000',
+          percentile: '0.999440000',
+          date: '2022-02-20',
+          'time-series': [
+            { epss: '0.944020000', percentile: '0.999440000', date: '2022-02-19' },
+            { epss: '0.960000000', percentile: '0.999500000', date: '2022-01-21' },
+          ],
+        },
+      ]);
+    const ts = await service.getTimeseries(
+      { cves: ['CVE-2021-44228'], date: '2022-02-20' },
+      createMockContext(),
+    );
+    expect(ts.provenance.modelMetadata).toMatchObject({
+      status: 'verified',
+      modelVersion: 'v2022.01.01',
+      scoreDate: '2022-02-20',
+    });
+    expect(ts.items[0]?.series[0]).toMatchObject({
+      date: '2022-01-21',
+      modelVersionSource: 'published_schedule',
+    });
+    expect(ts.items[0]?.series[0]?.modelVersion).toBeUndefined();
+    expect(ts.notices).toEqual([]);
+    expect(requestedUrls).toEqual([
+      '/epss_scores-2022-02-04.csv.gz',
+      '/epss_scores-2022-02-20.csv.gz',
+    ]);
+  });
+
+  it('falls back to the dated CSV when current CSV is ahead of latest API scores and caches both', async () => {
+    vi.setSystemTime(new Date('2026-12-04T15:00:00Z'));
+    const requestedUrls: string[] = [];
+    api = (url) =>
+      envelope(url, [
+        {
+          cve: 'CVE-2021-44228',
+          epss: '0.999990000',
+          percentile: '1.000000000',
+          date: '2026-12-03',
+        },
+      ]);
+    // Live-captured 2026-12-03 dated header with current redirecting ahead to 2026-12-04.
+    metadata = (_init, url) => {
+      requestedUrls.push(url.pathname);
+      if (url.pathname === '/epss_scores-current.csv.gz')
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'epss_scores-2026-12-04.csv.gz' },
+        });
+      if (url.pathname === '/epss_scores-2026-12-04.csv.gz')
+        return new Response(
+          '#model_version:v2026.06.15,score_date:2026-12-04T12:00:22Z\ncve,epss,percentile\n',
+        );
+      if (url.pathname === '/epss_scores-2026-12-03.csv.gz')
+        return new Response(
+          '#model_version:v2026.06.15,score_date:2026-12-03T12:00:22Z\ncve,epss,percentile\n',
+        );
+      throw new Error(`Unexpected header fetch: ${url.pathname}`);
+    };
+    const service = new domain.EpssService();
+    const first = await service.getScores({ cves: ['CVE-2021-44228'] }, createMockContext());
+    expect(first.scores[0]).toMatchObject({
+      cve: 'CVE-2021-44228',
+      date: '2026-12-03',
+      modelVersion: 'v2026.06.15',
+      modelVersionSource: 'csv_header',
+    });
+    expect(first.provenance.modelMetadata).toEqual({
+      status: 'verified',
+      sourceUrl: 'https://epss.empiricalsecurity.com/epss_scores-2026-12-03.csv.gz',
+      scoreDate: '2026-12-03',
+      modelVersion: 'v2026.06.15',
+    });
+    expect(first.notices).toEqual([]);
+    expect(requestedUrls).toEqual([
+      '/epss_scores-current.csv.gz',
+      '/epss_scores-2026-12-04.csv.gz',
+      '/epss_scores-2026-12-03.csv.gz',
+    ]);
+
+    // Second call during the same lag window reuses both cached headers with zero extra header fetches.
+    const second = await service.getScores({ cves: ['CVE-2021-44228'] }, createMockContext());
+    expect(second.provenance.modelMetadata).toEqual(first.provenance.modelMetadata);
+    expect(second.notices).toEqual([]);
+    expect(requestedUrls).toHaveLength(3);
+  });
+
+  it('names the returned score date in the recovery hint when implicit latest cannot verify via current or dated CSV', async () => {
+    vi.setSystemTime(new Date('2026-12-04T15:00:00Z'));
+    api = (url) => envelope(url, [row('CVE-2021-44228', { date: '2026-12-03' })]);
+    metadata = (_init, url) => {
+      if (url.pathname === '/epss_scores-current.csv.gz')
+        return new Response(
+          '#model_version:v2026.06.15,score_date:2026-12-04T12:00:22Z\ncve,epss,percentile\n',
+        );
+      return new Response('unavailable', { status: 503 });
+    };
+    const result = await new domain.EpssService().getScores(
+      { cves: ['CVE-2021-44228'] },
+      createMockContext(),
+    );
+    expect(result.scores[0]?.modelVersionSource).toBe('unavailable');
+    expect(result.provenance.modelMetadata.status).toBe('unavailable');
+    expect(result.notices).toEqual([expect.stringContaining('retry with date=2026-12-03.')]);
+    expect(result.notices.join(' ')).not.toContain('retry the same lookup later');
+  });
+
+  it('does not attempt a second dated CSV fetch when the current CSV lookup itself fails', async () => {
+    const requestedUrls: string[] = [];
+    metadata = (_init, url) => {
+      requestedUrls.push(url.pathname);
+      return new Response('unavailable', { status: 503 });
+    };
+    const result = await new domain.EpssService().getScores({ cves: ids(1) }, createMockContext());
+    expect(result.provenance.modelMetadata.status).toBe('unavailable');
+    expect(requestedUrls).toEqual(['/epss_scores-current.csv.gz']);
+    expect(result.notices).toEqual([expect.stringContaining(`retry with date=${date}.`)]);
+  });
+
+  it('skips dated CSV fallback when an implicit latest lookup returns a pre-v2 score date', async () => {
+    const requestedUrls: string[] = [];
+    api = (url) => envelope(url, [row('CVE-2021-41773', { date: '2022-02-03' })]);
+    metadata = (_init, url) => {
+      requestedUrls.push(url.pathname);
+      return new Response(header);
+    };
+    const result = await new domain.EpssService().getScores(
+      { cves: ['CVE-2021-41773'] },
+      createMockContext(),
+    );
+    expect(result.provenance.modelMetadata.status).toBe('unavailable');
+    expect(requestedUrls).toEqual(['/epss_scores-current.csv.gz']);
+    expect(result.notices).toEqual([expect.stringContaining('retry with date=2022-02-03.')]);
   });
 });

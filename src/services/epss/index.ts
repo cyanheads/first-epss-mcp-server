@@ -25,6 +25,7 @@ export {
   normalizeScore,
   probability,
   shiftDate,
+  splitCveInput,
 } from './normalization.js';
 export type {
   BatchAccounting,

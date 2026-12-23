@@ -2,8 +2,13 @@
  * @fileoverview Described public EPSS tool schemas.
  * @module mcp-server/tools/schemas
  */
-import { z } from '@cyanheads/mcp-ts-core';
-import { FIRST_SCORE_DATE, isCalendarDate } from '../../services/epss/index.js';
+import { type HandlerContext, z } from '@cyanheads/mcp-ts-core';
+import {
+  type BatchAccounting,
+  FIRST_SCORE_DATE,
+  isCalendarDate,
+  splitCveInput,
+} from '../../services/epss/index.js';
 
 /** Finite unit-interval value. */
 export const probabilitySchema = z.number().min(0).max(1);
@@ -24,18 +29,12 @@ export const cveSchema = z
   .max(128)
   .refine((value) => value.trim().length > 0, 'Supply a nonempty CVE identifier.')
   .describe(
-    'Complete CVE-YYYY-NNNN identifier; whitespace, case and Unicode dashes are normalized.',
+    'Complete CVE-YYYY-NNNN identifier; case, Unicode dashes and horizontal space or underscore separators between parts are normalized.',
   );
-/** Batch input with domain-specific comma/newline normalization. */
+/** Batch input with domain-specific comma/newline and horizontal-separator normalization. */
 export const cvesSchema = z
   .preprocess(
-    (value) =>
-      typeof value === 'string'
-        ? value
-            .split(/[\s,;]+/)
-            .map((part) => part.trim())
-            .filter(Boolean)
-        : value,
+    (value) => (typeof value === 'string' ? splitCveInput(value) : value),
     z.array(cveSchema).min(1).max(5000),
   )
   .describe(
@@ -131,23 +130,6 @@ export const accountingShape = {
     .int()
     .optional()
     .describe('Processed identifiers whose complete score, history or unscored entry is included.'),
-  withheldCount: z
-    .number()
-    .int()
-    .optional()
-    .describe(
-      'Processed identifiers withheld by the response byte budget; queried valid entries are included in processedCount.',
-    ),
-  withheldCves: z
-    .array(z.string().describe('Already processed identifier withheld from this response.'))
-    .optional()
-    .describe(
-      'Already processed identifiers withheld by the byte budget, in original input order; may be a preview.',
-    ),
-  withheldCvesComplete: z
-    .boolean()
-    .optional()
-    .describe('True when withheldCves includes every withheld identifier.'),
   deferredCount: z
     .number()
     .int()
@@ -156,20 +138,14 @@ export const accountingShape = {
   deferredCvesComplete: z
     .boolean()
     .optional()
-    .describe('True when deferredCves includes every never-queried deferred identifier.'),
-  budgetLimited: z
-    .boolean()
-    .optional()
-    .describe(
-      'True when whole entries or accounting lists were shortened to fit the serialized response budget.',
-    ),
+    .describe('True; deferredCves includes every never-queried deferred identifier.'),
   unscoredCves: z
     .array(unscoredSchema)
     .describe('Retained processed identifiers without scores, in request order.'),
   deferredCves: z
     .array(z.string().describe('Identifier not queried.'))
     .describe(
-      'Never-queried identifiers beyond this call workload cap; complete unless deferredCvesComplete is false. Resume using nextBatchOffset and the original submission.',
+      'Never-queried identifiers beyond this call workload cap. Resume using nextBatchOffset and the original submission.',
     ),
   requestedCount: z.number().int().describe('Unique normalized identifiers submitted.'),
   processedCount: z
@@ -183,3 +159,22 @@ export const accountingShape = {
 export const noticeEnrichment = {
   notice: z.string().optional().describe('Missing-data, deferred-work or model-metadata caveats.'),
 };
+
+/** Attach complete batch-continuation accounting and emit success notices. */
+export function finalizeBatch<T extends BatchAccounting>(
+  result: T,
+  batchOffset: number,
+  notices: readonly string[],
+  ctx: Pick<HandlerContext, 'enrich'>,
+) {
+  if (notices.length) ctx.enrich.notice(notices.join('\n'));
+  const next = batchOffset + result.processedCount;
+  return {
+    ...result,
+    batchOffset,
+    returnedCount: result.processedCount,
+    deferredCount: result.deferredCves.length,
+    deferredCvesComplete: true,
+    ...(next < result.requestedCount ? { nextBatchOffset: next } : {}),
+  };
+}
