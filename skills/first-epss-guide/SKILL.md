@@ -4,7 +4,7 @@ description: Gates and workflows for the epss_* tools (FIRST EPSS). When EPSS an
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -35,18 +35,17 @@ EPSS is a likelihood forecast and nothing else. No epss_* tool retrieves CVSS (e
 
 **While paging**
 
-4. **A batch is done when `nextBatchOffset` is absent.** `deferredCount: 0` does not mean done. A near-full batch comes back `budgetLimited`, with already-processed entries withheld and a `nextBatchOffset` even though nothing was deferred. Take the continuation `date` from the first response's `provenance.scoreDates`, so a run that crosses FIRST's daily publish stays on one snapshot.
-5. **A year-filtered search is done when `hasMore` is false.** The first pages can have no exact-year matches because FIRST's candidate search also matches those digits elsewhere in the ID. When `nextOffset` is present, keep the filters and applied `limit`. Use the returned score date unless the query uses `addedWithinDays` (gate 9).
-6. **Keep `limit` at a few hundred.** A larger page is cut to fit the byte budget. `nextOffset` then points back at the first withheld row, so the next call fetches those rows again.
+4. **A batch is done when `nextBatchOffset` is absent.** Every processed entry in the current page is returned (up to 500 for scores and prioritization, 50 for timeseries), and `deferredCves` lists every remaining unqueried ID. Take the continuation `date` from the first response's `provenance.scoreDates`, so a run that crosses FIRST's daily publish stays on one snapshot.
+5. **A year-filtered search is done when `hasMore` is false.** The first pages can have no exact-year matches because FIRST's candidate search also matches those digits elsewhere in the ID. When `nextOffset` is present, keep the filters and applied `limit` (default 100, max 10,000). Use the returned score date unless the query uses `addedWithinDays` (gate 8).
 
 **Before drawing a conclusion**
 
-7. **Treat a missing score as unknown, never zero.** EPSS v1 snapshots from 2021-04-14 through 2022-02-03 cover CVE IDs from 2017 onward. If a pre-2017 CVE is `not_returned` on a v1 date, retry on or after 2022-02-04, when v2 began publishing. For other omissions, check the CVE record before drawing conclusions.
-8. **Discovery pages are not EPSS-ranked.** FIRST currently returns candidates in descending CVE-ID string order (CVE-2026-8037 before CVE-2026-39987) whatever ordering is requested, so the first page does not hold the top scorers. To rank, raise `minEpss` (or `minPercentile`) until `candidateTotal` is small enough to page through, collect every page, and sort locally.
-9. **Omit `date` on every `addedWithinDays` page.** The combination fails with `invalid_filter_combination`. Continue with the same filters, applied `limit`, and `nextOffset` as `offset`, including after a byte-limited or empty exact-year page. Candidates can shift between calls as the live dataset changes.
-10. **Check model boundaries before explaining score movement.** If `crossesModelBoundary` is true, use `modelBoundariesCrossed` for the exact transition date or `modelBoundaryEvidence` for the interval. A transition can affect scores. Check the percentile series too, since the score and the rank can move differently.
-11. **Check for incomplete boundary coverage.** `modelBoundaryCoverageThrough` dates the published schedule. Beyond it, verified headers can show a change between endpoints. Equal endpoint versions can hide an intervening change, so preserve the uncertainty when `modelBoundaryCoverageIncomplete` is present.
-12. **Compare `modelVersion` before comparing scores from two dates.** If the versions differ, the difference mixes model change with any real movement. Report it that way, not as a trend.
+6. **Treat a missing score as unknown, never zero.** EPSS v1 snapshots from 2021-04-14 through 2022-02-03 cover CVE IDs from 2017 onward. If a pre-2017 CVE is `not_returned` on a v1 date, retry on or after 2022-02-04, when v2 began publishing. For other omissions, check the CVE record before drawing conclusions.
+7. **Discovery pages are not EPSS-ranked.** FIRST currently returns candidates in descending CVE-ID string order (CVE-2026-8037 before CVE-2026-39987) whatever ordering is requested, so the first page does not hold the top scorers. To rank, raise `minEpss` (or `minPercentile`) until `candidateTotal` is small enough to page through, collect every page, and sort locally.
+8. **Omit `date` on every `addedWithinDays` page.** The combination fails with `invalid_filter_combination`. Continue with the same filters, applied `limit`, and `nextOffset` as `offset`, including after an empty exact-year page. Candidates can shift between calls as the live dataset changes.
+9. **Check model boundaries before explaining score movement.** If `crossesModelBoundary` is true, use `modelBoundariesCrossed` for the exact transition date or `modelBoundaryEvidence` for the interval. A transition can affect scores. Check the percentile series too, since the score and the rank can move differently.
+10. **Check for incomplete boundary coverage.** `modelBoundaryCoverageThrough` dates the published schedule. Beyond it, verified headers can show a change between endpoints. Equal endpoint versions can hide an intervening change, so preserve the uncertainty when `modelBoundaryCoverageIncomplete` is present.
+11. **Compare `modelVersion` before comparing scores from two dates.** If the versions differ, the difference mixes model change with any real movement. Report it that way, not as a trend.
 
 ## Workflows
 
@@ -62,10 +61,10 @@ EPSS is a likelihood forecast and nothing else. No epss_* tool retrieves CVSS (e
 1. Call epss_get_timeseries anchored on the end of the period (omit `date` for now).
 2. For more than 30 days, call again with each item's `previousAnchorDate`. The windows abut without overlap. If that snapshot is unavailable, step back a day.
 3. If `delta7d` or `delta30d` is missing, describe the observed series. Don't interpolate.
-4. Apply gates 10–12 before attributing the change to anything.
+4. Apply gates 9–11 before attributing the change to anything.
 
 ### Find candidates
 
-- **High likelihood now:** a `minEpss` or `minPercentile` bound. Page through everything when the order matters (gate 8).
-- **Newly added to EPSS:** `addedWithinDays` with no `date` (gate 9).
+- **High likelihood now:** a `minEpss` or `minPercentile` bound. Page through everything when the order matters (gate 7).
+- **Newly added to EPSS:** `addedWithinDays` with no `date` (gate 8).
 - **One CVE year:** `year` plus a score bound, paged until `hasMore` is false (gate 5).

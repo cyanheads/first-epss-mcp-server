@@ -4,7 +4,7 @@
 
 **Version:** 0.3.0
 
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 
@@ -24,10 +24,10 @@ Package/install identity is `@cyanheads/first-epss-mcp-server`; registry identit
 - **Secrets in env vars only** — never hardcoded.
 - **Cut noise.** No speculative abstractions, fallback facts, or guards for states already ruled out by validated schemas.
 - **Preserve unknowns.** Missing EPSS is not zero risk; missing CVSS is not low severity. Probability and percentile are different metrics. Model changes alone do not establish new vulnerability evidence.
-- **Preserve bounded work.** Scores/prioritization process 500 unique CVEs; history processes 50; the submission ceiling is 5,000 entries. Batch tools bound each serialized caller surface to 65,536 UTF-8 bytes, retaining whole entries and explicit full counts/preview completeness. Resume with the original submission, returned date, original severity/policy and `nextBatchOffset` as `batchOffset`; already-processed withheld entries differ from never-queried deferrals.
+- **Preserve bounded work.** Scores/prioritization process 500 unique CVEs; history processes 50; the submission ceiling is 5,000 entries. The caller's batch cap and threshold `limit` (default 100, clamped to 10,000) are the only page boundaries — return every processed entry and every examined match, with complete `deferredCves`. Resume with the original submission, returned date, original severity/policy and `nextBatchOffset` as `batchOffset`.
 - **Close the loop on issues.** Follow the authorized workflow's issue-update and closure steps, describing the concrete change for future readers.
-- **Candidate byte continuation.** All four dynamic tools bound each serialized caller surface to 65,536 UTF-8 bytes. Threshold discovery retains whole matches in upstream candidate order, discloses budget cuts with nested `budgetLimited`/`withheldCount`, and resumes at the first withheld match's exact upstream candidate position. Preserve the actual `examinedCount`; an empty year-filtered page advances across every inspected candidate. Candidate-position metadata stays internal. Keep every recency page undated; other queries pin to the returned score date.
-- **Literal accounting and completion.** Malformed identifiers render as Markdown-escaped JSON string literals to preserve embedded whitespace/control bytes; canonical CVEs stay plain. Measure the final quoted notice trailer (`measuredSurfaces` mirrors the framework's `ctx.enrich.notice` blockquote byte-for-byte). Exhausted batch/candidate offsets report completion; empty exact-year pages describe only that page. Threshold positive safe-integer limits above 10,000 clamp before the service call and disclose requested/applied values.
+- **Candidate continuation.** Threshold discovery retains every matching record from the examined candidate page in upstream candidate order and sets `nextOffset = offset + examinedCount` when `hasMore` is true. Preserve the actual `examinedCount`; an empty year-filtered page advances across every inspected candidate. Keep every recency page undated; other queries pin to the returned score date.
+- **Literal accounting and completion.** Malformed identifiers render as Markdown-escaped JSON string literals to preserve embedded whitespace/control bytes; canonical CVEs stay plain. Exhausted batch/candidate offsets report completion; empty exact-year pages describe only that page. Threshold positive safe-integer limits above 10,000 clamp before the service call and disclose requested/applied values.
 
 ## Patterns
 
@@ -57,7 +57,7 @@ The metadata cache holds public header data only. A failed metadata read can lea
 |:---|:---|
 | `src/index.ts` | Register five tools; initialize/dispose the service |
 | `src/mcp-server/tools/definitions/` | Tool definitions and public registration barrel |
-| `src/mcp-server/tools/{format,history,response-budget,schemas}.ts` | Text output, exact-date policy, byte budgeting, described schemas |
+| `src/mcp-server/tools/{format,history,prioritization-conflicts,schemas}.ts` | Text output, exact-date policy, conflict diagnostics, described schemas |
 | `src/services/epss/epss-service.ts` | FIRST requests, pacing, retries, chunking, attribution |
 | `src/services/epss/model-header.ts` | Bounded CSV-header reader and public metadata cache |
 | `src/services/epss/{normalization,errors,types,index}.ts` | IDs/dates/models, safe errors, service contracts/barrel |
