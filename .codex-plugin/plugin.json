@@ -1,6 +1,6 @@
 {
   "name": "first-epss-mcp-server",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Look up FIRST EPSS scores and history, compare daily snapshots, rank CVEs by probability, and prioritize fixes with caller-supplied CVSS via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
