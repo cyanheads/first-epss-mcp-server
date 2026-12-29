@@ -175,7 +175,7 @@ describe('batch accounting and snapshot contracts', () => {
     const result = await new domain.EpssService().getScores({ cves: ['bad'] }, createMockContext());
     expect(result.scores).toEqual([]);
     expect(result.unscoredCves[0]?.reason).toBe('invalid_format');
-    expect(result.notices.join(' ')).toContain('No requested CVEs');
+    expect(result.notices.join(' ')).toContain('No requested CVEs were queried');
     expect(calls).toEqual([]);
     expect(headerCalls).toBe(0);
   });
@@ -392,7 +392,7 @@ describe('candidate paging', () => {
         'percentile-gt': '0',
         'percentile-lt': '1',
         ...(filter.addedWithinDays ? { days: '3' } : { date: '2025-01-01' }),
-        order: '!epss',
+        sort: '-epss',
         limit: '1',
         offset: '0',
       });
@@ -439,6 +439,72 @@ describe('candidate paging', () => {
 });
 
 describe('transport failures and cancellation', () => {
+  it('bounds a dense multi-year walk at forty actual requests', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(`${date}T15:00:00Z`));
+    api = (url) => {
+      const day = url.searchParams.get('date')!;
+      return envelope(url, [
+        row(undefined, {
+          date: day,
+          'time-series': Array.from({ length: 30 }, (_, i) =>
+            row(undefined, { date: domain.shiftDate(day, -1 - i) }),
+          ),
+        }),
+      ]);
+    };
+    metadata = (_init, url) =>
+      new Response(
+        `#model_version:v2026.06.15,score_date:${url.pathname.slice(13, 23)}T12:00:00Z\n`,
+      );
+    const operation = new domain.EpssService().getTimeseries(
+      { cves: ids(1), date, startDate: '2021-04-14' },
+      createMockContext(),
+    );
+    await vi.advanceTimersByTimeAsync(15000);
+    const result = await operation;
+    expect(calls).toHaveLength(40);
+    expect(headerCalls).toBe(2);
+    expect(result.items[0]?.series).toHaveLength(1239);
+    expect(result.range?.previousAnchorDate).toBe('2023-05-27');
+    expect(result.notices).toContainEqual(expect.stringContaining('Partial history'));
+  });
+  it('charges retries and chunks to one history budget and resumes at the last singleton', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(`${date}T15:00:00Z`));
+    const cves = Array.from({ length: 50 }, (_, i) => `CVE-2026-${String(i).padStart(51, '0')}`);
+    api = (url) =>
+      calls.length === 1 ? new Response('temporary', { status: 503 }) : envelope(url, []);
+    const operation = new domain.EpssService().getTimeseries(
+      { cves, date, startDate: '2026-09-29' },
+      createMockContext(),
+    );
+    await vi.advanceTimersByTimeAsync(15000);
+    const result = await operation;
+    expect(calls).toHaveLength(39);
+    expect(calls[0]?.href).toBe(calls[1]?.href);
+    expect(result.range).toMatchObject({
+      coveredFrom: '2026-09-30',
+      previousAnchorDate: '2026-09-29',
+    });
+    expect(result.unscoredCves).toHaveLength(50);
+    expect(headerCalls).toBe(0);
+  });
+  it('stops the range walk when cancelled during the second request', async () => {
+    const controller = new AbortController();
+    api = (url) => {
+      if (calls.length === 2) controller.abort();
+      return envelope(url, []);
+    };
+    await expect(
+      new domain.EpssService().getTimeseries(
+        { cves: ids(1), date, startDate: '2026-09-01' },
+        createMockContext({ signal: controller.signal }),
+      ),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    expect(calls).toHaveLength(2);
+    expect(headerCalls).toBe(0);
+  });
   it('stops a slow multi-chunk workload at the whole-call deadline', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(`${date}T15:00:00Z`));

@@ -72,6 +72,7 @@ export function accountingText(
     unscoredCves: (UnscoredCve & { cvssBaseScore?: number | undefined })[];
     batchOffset?: number | undefined;
     nextBatchOffset?: number | undefined;
+    range?: { anchorDate: string } | undefined;
     returnedCount?: number | undefined;
     deferredCount?: number | undefined;
     deferredCvesComplete?: boolean | undefined;
@@ -87,7 +88,13 @@ export function accountingText(
           ...(value.nextBatchOffset === undefined
             ? []
             : [
-                `Next batch offset: ${value.nextBatchOffset}. Call ${tool} with the original cves, batchOffset=${value.nextBatchOffset}, and the returned score date (or requested date when no scores were returned)${tool === 'epss_prioritize_cves' ? ', retaining original severity inputs and policy' : ''}.`,
+                value.range
+                  ? `Next batch offset: ${value.nextBatchOffset}. Call ${tool} with the original cves, startDate and interval, batchOffset=${value.nextBatchOffset}, and date=${value.range.anchorDate}.`
+                  : tool === 'epss_get_timeseries' &&
+                      value.unscoredCves.length === value.processedCount &&
+                      value.unscoredCves.every((item) => item.reason === 'invalid_format')
+                    ? `Next batch offset: ${value.nextBatchOffset}. Call ${tool} with the original cves, batchOffset=${value.nextBatchOffset}, and the original date, startDate and interval if supplied.`
+                    : `Next batch offset: ${value.nextBatchOffset}. Call ${tool} with the original cves, batchOffset=${value.nextBatchOffset}, and the returned score date (or requested date when no scores were returned)${tool === 'epss_prioritize_cves' ? ', retaining original severity inputs and policy' : ''}.`,
               ]),
         ]),
     unscoredText(value.unscoredCves, tool === 'epss_prioritize_cves'),

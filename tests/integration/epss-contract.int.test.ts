@@ -526,7 +526,7 @@ describe('pagination and literal accounting regressions', () => {
     const result = await runToolContract(epssQueryThreshold, { minEpss: 0, date, offset });
     const notice = enriched(result).notice as string;
     expect(notice).toContain(total ? 'Candidate pagination complete' : 'No CVEs matched');
-    expect(text(result)).toContain(notice);
+    expect(text(result)).toContain(notice.replaceAll('\n', '\n> '));
   });
   it('describes an empty final exact-year page without a global no-match claim', async () => {
     api = (url) => envelope(url, [row('CVE-2025-2021')], 1);
@@ -918,7 +918,7 @@ describe('score lookup caller contract', () => {
     expect(text(result)).toContain('No scored records.');
     expect(text(result)).toContain('No requested CVEs');
     const notice =
-      "No requested CVEs were returned by EPSS. Call epss_list_reference with topic='coverage' before interpreting the missing scores.";
+      "No requested CVEs were queried because every identifier in this batch has invalid format. Check the identifiers against epss_list_reference with topic='coverage'.";
     expect(result.structuredContent).toMatchObject({ notice });
     expect(text(result)).toContain(notice);
     expect(calls).toEqual([]);
@@ -931,6 +931,20 @@ describe('score lookup caller contract', () => {
     expect(text(result)).toContain('"4": invalid_format');
     expect(calls).toEqual([]);
   });
+  it.each([epssGetScores, epssPrioritizeCves, epssGetTimeseries])(
+    'distinguishes invalid-only input from a real omission for $name',
+    async (tool) => {
+      const cves = tool === epssPrioritizeCves ? [{ cve: 'bad' }] : ['bad'];
+      const result = await runToolContract(tool, { cves, date });
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining('No requested CVEs were queried'),
+        unscoredCves: [{ reason: 'invalid_format' }],
+      });
+      expect(text(result)).not.toContain('returned by EPSS');
+      expect(calls).toEqual([]);
+      expect(headerCalls).toEqual([]);
+    },
+  );
 });
 
 describe('inclusive prioritization policy', () => {
@@ -1212,7 +1226,7 @@ describe('exact-date history policy', () => {
     expect(text(result)).toContain('Boundary coverage is incomplete');
     provenanceParity(value.provenance, text(result));
   });
-  it('keeps a possible rollback unknown when verified endpoints match across missing days', async () => {
+  it('discloses the rollback assumption when scheduled endpoints match across missing days', async () => {
     vi.setSystemTime(new Date('2026-11-21T15:00:00Z'));
     const anchor = '2026-11-20';
     const earlier = '2026-11-13';
@@ -1234,12 +1248,14 @@ describe('exact-date history policy', () => {
       current: { modelVersion: 'v2026.06.15', modelVersionSource: 'csv_header' },
       series: [{ date: earlier, modelVersion: 'v2026.06.15', modelVersionSource: 'csv_header' }],
       modelBoundariesCrossed: [],
-      modelBoundaryCoverageIncomplete: true,
+      modelBoundaryCoverageThrough: anchor,
       deltaComparisons: [{ days: 7, crossesModelBoundary: false }],
     });
     expect(item).not.toHaveProperty('modelBoundaryEvidence');
     expect(headerCalls.map((url) => url.pathname.slice(13, 23)).sort()).toEqual([earlier, anchor]);
-    expect(text(result)).toContain('Boundary coverage is incomplete');
+    expect(item).not.toHaveProperty('modelBoundaryCoverageIncomplete');
+    expect(enriched(result).notice).toContain('rollback');
+    expect(text(result)).toContain('rollback');
     expect(text(result)).not.toContain('Model version changed between');
   });
   it('dates a change established by adjacent verified daily headers', async () => {
@@ -1414,7 +1430,7 @@ describe('discovery candidate pagination', () => {
     for (const [index, expected] of [[], ['CVE-2021-1000'], ['CVE-2021-1001']].entries()) {
       const result = await runToolContract(epssQueryThreshold, { ...filters, offset });
       const value = success(result, epssQueryThreshold.output);
-      expect(value.filters).toEqual({ ...filters, offset: index });
+      expect(value.filters).toEqual({ ...filters, offset: index, sort: 'epss' });
       expect(value.scores.map((score) => score.cve)).toEqual(expected);
       expect(value.provenance.scoreDates).toEqual([date]);
       expect(value.pagination.nextOffset).toBe(index < 2 ? index + 1 : undefined);
@@ -1523,7 +1539,7 @@ describe('discovery candidate pagination', () => {
       'percentile-gt': '0',
       'percentile-lt': '1',
       days: '3',
-      order: '!epss',
+      sort: '-epss',
       limit: '1',
       offset: '0',
     });
@@ -1591,6 +1607,30 @@ describe('discovery candidate pagination', () => {
 });
 
 describe('reference and failure consumption paths', () => {
+  it.each([epssGetScores, epssGetTimeseries, epssPrioritizeCves])(
+    'distinguishes a missing latest score from a dated omission for $name',
+    async (definition) => {
+      api = (url) => envelope(url, [row(cve(0))]);
+      const ids = [cve(0), cve(1), 'BAD'];
+      const cves =
+        definition === epssPrioritizeCves ? ids.map((cve) => ({ cve, cvssBaseScore: 0 })) : ids;
+      for (const input of [{ cves }, { cves, date: ' ' }, { cves, date }]) {
+        const result = await runToolContract(definition, input);
+        const { unscoredCves } = definition.output.parse(result.structuredContent);
+        const missing = unscoredCves[0]!;
+        expect(missing.reason).toBe('not_returned');
+        expect(missing.guidance).toContain('CVE record');
+        expect(missing.guidance).toContain('earlier date');
+        expect(missing.guidance).toContain(definition.name);
+        expect(missing.guidance.includes('later date')).toBe(input.date === date);
+        expect(missing.guidance.includes('epss_get_scores')).toBe(definition === epssGetScores);
+        expect(text(result)).toContain(missing.guidance);
+        expect(unscoredCves[1]?.reason).toBe('invalid_format');
+        expect(unscoredCves[1]?.guidance).not.toContain('earlier date');
+        if (definition === epssPrioritizeCves) expect(missing).toMatchObject({ cvssBaseScore: 0 });
+      }
+    },
+  );
   it.each([epssGetScores, epssGetTimeseries, epssPrioritizeCves])(
     'explains v1 omissions and preserves ordinary omissions for $name',
     async (definition) => {
@@ -1683,16 +1723,22 @@ describe('reference and failure consumption paths', () => {
       expect(text(result)).not.toContain('CVSS');
     },
   );
-  it('accepts the new current UTC year after a process crosses rollover', async () => {
+  it('advances the next CVE year at UTC rollover without a restart', async () => {
+    const tooEarly = await runToolContract(epssQueryThreshold, { year: 2028 });
+    errorParity(tooEarly, JsonRpcErrorCode.ValidationError, 'invalid_year');
+    expect(calls).toEqual([]);
     vi.setSystemTime(new Date('2027-01-01T00:00:00Z'));
     api = (url) => envelope(url, []);
     const result = await runToolContract(epssQueryThreshold, { year: 2027 });
     success(result, epssQueryThreshold.output);
     expect(calls[0]?.searchParams.get('q')).toBe('2027');
-    const future = await runToolContract(epssQueryThreshold, { year: 2028 });
-    expect(future.isError).toBe(true);
-    expect(text(future)).toContain('current UTC year');
-    expect(calls).toHaveLength(1);
+    const next = await runToolContract(epssQueryThreshold, { year: 2028 });
+    success(next, epssQueryThreshold.output);
+    expect(calls[1]?.searchParams.get('q')).toBe('2028');
+    const future = await runToolContract(epssQueryThreshold, { year: 2029 });
+    errorParity(future, JsonRpcErrorCode.ValidationError, 'invalid_year');
+    expect(text(future)).toContain('2028');
+    expect(calls).toHaveLength(2);
   });
   it.each([epssGetScores, epssGetTimeseries, epssQueryThreshold])(
     '$name explains unavailable snapshots without exposing upstream text',
@@ -1819,7 +1865,7 @@ describe('notice trailer rendering and #24/#25/#26 tool contracts', () => {
   it('renders a single-line notice as a CommonMark blockquote', async () => {
     const result = await runToolContract(epssGetScores, { cves: ['bad'] });
     expectBlockquoteNotice(result, [
-      "No requested CVEs were returned by EPSS. Call epss_list_reference with topic='coverage' before interpreting the missing scores.",
+      "No requested CVEs were queried because every identifier in this batch has invalid format. Check the identifiers against epss_list_reference with topic='coverage'.",
     ]);
   });
 
@@ -1858,7 +1904,7 @@ describe('notice trailer rendering and #24/#25/#26 tool contracts', () => {
     }
   });
 
-  it('skips dated CSV header fetches for EPSS v1 dates across all four dynamic tools with zero notices', async () => {
+  it('skips dated CSV header fetches for EPSS v1 dates across all four API tools with zero notices', async () => {
     metadata = () => new Response('cve,epss,percentile\nCVE-2021-30807,0.00786,0.5296\n');
     api = (url) =>
       envelope(url, [
@@ -1895,7 +1941,7 @@ describe('notice trailer rendering and #24/#25/#26 tool contracts', () => {
     expect(headerCalls).toEqual([]);
   });
 
-  it('verifies implicit latest via dated CSV fallback across all four dynamic tools when current CSV leads API', async () => {
+  it('verifies implicit latest via dated CSV fallback across all four API tools when current CSV leads API', async () => {
     api = (url) =>
       envelope(url, [
         {

@@ -21,18 +21,56 @@ const windowShape = {
   startDate: z.string().describe('First calendar date in the window.'),
   endDate: z.string().describe('Last calendar date in the window.'),
 };
+const intervalSchema = z.enum(['day', 'week', 'month']);
 /** Retrieve anchors and preceding observations without interpolation. */
 export const epssGetTimeseries = tool('epss_get_timeseries', {
   description:
-    'Retrieve an EPSS anchor and up to 30 preceding daily observations for up to 50 unique CVEs from batchOffset, returning every processed history item. Resume CVE batches with nextBatchOffset as batchOffset, the original cves and returned score date as date; deferredCves lists all never-queried entries beyond the per-call cap. Exact 7-day and 30-day deltas require their calendar baselines; gaps remain unknown. Model boundaries do not explain score movement. Re-anchor using previousAnchorDate for the preceding history window; that snapshot may be unavailable.',
+    'Retrieve an EPSS anchor and up to 30 preceding daily observations for up to 50 unique CVEs from batchOffset. Supply startDate for a longer or shorter range, bounded to 40 API requests. Continue earlier history using previousAnchorDate and resume CVE batches with nextBatchOffset, the original cves and the same anchor date. Each processed entry is returned and deferredCves lists every unqueried entry. Exact 7-day and 30-day deltas require calendar baselines. Gaps remain unknown and model changes do not explain score movement.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  input: z.object({ cves: cvesSchema, date: dateSchema, batchOffset: batchOffsetSchema }),
+  input: z.object({
+    cves: cvesSchema,
+    date: dateSchema,
+    batchOffset: batchOffsetSchema,
+    startDate: dateSchema.describe(
+      'Inclusive UTC date YYYY-MM-DD from 2021-04-14, strictly before date or the latest available anchor. Omit for a single window.',
+    ),
+    interval: intervalSchema
+      .optional()
+      .describe(
+        'With startDate, retain the last preceding observation per UTC day (default), ISO week or calendar month. Ignored without startDate.',
+      ),
+  }),
   output: z.object({
+    range: z
+      .object({
+        startDate: z.string().describe('Inclusive requested start date.'),
+        anchorDate: z
+          .string()
+          .describe('Requested or latest snapshot date, including when some CVEs were unscored.'),
+        coveredFrom: z.string().describe('Earliest day examined for the whole batch on this page.'),
+        interval: intervalSchema.describe('Applied calendar sampling period.'),
+        previousAnchorDate: z
+          .string()
+          .optional()
+          .describe(
+            'Next unexamined day. Resume with this date and the same cves, batchOffset, startDate and interval. For a single remaining date omit startDate and interval and use only current.',
+          ),
+      })
+      .optional()
+      .describe('Coverage and continuation for an explicit range, including pages without scores.'),
     items: z
       .array(
         z
           .object({
-            current: scoreSchema.describe('Anchor score, separate from preceding history.'),
+            current: scoreSchema.describe(
+              'Newest observed score on this page, separate from preceding history. Deltas use this date.',
+            ),
+            anchorUnscored: z
+              .literal(true)
+              .optional()
+              .describe(
+                'FIRST returned no score for the CVE at range.anchorDate. The current score is from an earlier day.',
+              ),
             series: z
               .array(scoreSchema)
               .describe(
@@ -40,12 +78,14 @@ export const epssGetTimeseries = tool('epss_get_timeseries', {
               ),
             requestedWindow: z
               .object(windowShape)
-              .describe('Anchor minus 30 through anchor minus one calendar day.'),
+              .describe(
+                'Days checked before the requested anchor, starting at range.coveredFrom or 30 days before the anchor.',
+              ),
             previousAnchorDate: z
               .string()
               .optional()
               .describe(
-                'Anchor minus 31 days for the preceding window; absent before 2021-04-14. Snapshot availability is not guaranteed.',
+                'Day before the covered window when history remains. Snapshot availability is not guaranteed.',
               ),
             observedWindow: z
               .object({
@@ -53,13 +93,15 @@ export const epssGetTimeseries = tool('epss_get_timeseries', {
                 observationCount: z
                   .number()
                   .int()
-                  .describe('Number of available preceding observations.'),
+                  .describe('Number of preceding observations before sampling.'),
               })
               .optional()
               .describe('Extent and count of preceding data; absent when no observations exist.'),
             missingDates: z
               .array(z.string().describe('Missing expected calendar date.'))
-              .describe('Every gap in the requested preceding window.'),
+              .describe(
+                'Gaps in the preceding window. For ranges, dates before the earliest observation returned no observations and are omitted from this list.',
+              ),
             delta7d: z
               .number()
               .optional()
@@ -81,7 +123,7 @@ export const epssGetTimeseries = tool('epss_get_timeseries', {
                     crossesModelBoundary: z
                       .boolean()
                       .describe(
-                        'The comparison contains a dated transition or an interval with differing verified endpoint versions. False means no change was established.',
+                        'The comparison contains a dated transition or an interval with differing verified versions. False means no change was established.',
                       ),
                   })
                   .describe('One exact-date comparison.'),
@@ -108,7 +150,9 @@ export const epssGetTimeseries = tool('epss_get_timeseries', {
               .describe('Transitions strictly after earliest observed date through anchor.'),
             modelBoundaryCoverageThrough: z
               .string()
-              .describe('Last date the model schedule was verified.'),
+              .describe(
+                'Inferred schedule coverage through the published cutoff or a confirming anchor header. This assumes no unreported model change and rollback.',
+              ),
             modelBoundaryCoverageIncomplete: z
               .literal(true)
               .optional()
@@ -122,7 +166,7 @@ export const epssGetTimeseries = tool('epss_get_timeseries', {
               })
               .optional()
               .describe(
-                'Endpoints verify a model change within the interval without establishing its exact timing.',
+                'The latest verified earlier observation with a different model establishes a change by the endpoint, with exact timing unknown.',
               ),
           })
           .describe('One anchor and its derived history.'),
@@ -132,6 +176,14 @@ export const epssGetTimeseries = tool('epss_get_timeseries', {
   }),
   enrichment: noticeEnrichment,
   errors: [
+    {
+      reason: 'invalid_history_range',
+      code: JsonRpcErrorCode.ValidationError,
+      thrownBy: 'service',
+      retryable: false,
+      when: 'startDate is on or after the explicit or latest anchor.',
+      recovery: 'Use startDate before the returned anchor date, or omit startDate for one window.',
+    },
     {
       reason: 'snapshot_unavailable',
       code: JsonRpcErrorCode.ValidationError,
@@ -151,35 +203,50 @@ export const epssGetTimeseries = tool('epss_get_timeseries', {
     },
   ],
   async handler(input, ctx) {
-    const { notices, items, ...result } = await getEpssService().getTimeseries(
+    const { notices, items, coverageThrough, ...result } = await getEpssService().getTimeseries(
       {
         cves: input.cves,
         batchOffset: input.batchOffset,
         ...(input.date === undefined ? {} : { date: input.date }),
+        ...(input.startDate === undefined ? {} : { startDate: input.startDate }),
+        ...(input.interval === undefined ? {} : { interval: input.interval }),
       },
       ctx,
     );
     return finalizeBatch(
-      { ...result, items: items.map(deriveHistory) },
+      { ...result, items: items.map((item) => deriveHistory(item, coverageThrough, result.range)) },
       input.batchOffset,
       notices,
       ctx,
     );
   },
   format(result) {
+    const range = result.range;
     return [
       {
         type: 'text',
         text: [
+          ...(range
+            ? [
+                `Range: ${range.startDate} through ${range.anchorDate}. Covered from ${range.coveredFrom}. Interval: ${range.interval}. Earlier covered days before the first observation have no returned score.`,
+                ...(range.previousAnchorDate
+                  ? [
+                      range.previousAnchorDate === range.startDate
+                        ? `Previous anchor date: ${range.previousAnchorDate}. For this last day call epss_get_timeseries with the same cves and batchOffset, date=${range.previousAnchorDate}, omitting startDate and interval. Use only current.`
+                        : `Previous anchor date: ${range.previousAnchorDate}. Continue epss_get_timeseries with date=${range.previousAnchorDate} and the same cves, batchOffset, startDate and interval.`,
+                    ]
+                  : []),
+              ]
+            : []),
           ...result.items.map((item) =>
             [
               `## ${item.current.cve}`,
-              'Anchor:',
+              item.anchorUnscored ? 'Requested anchor unscored. Latest observed score:' : 'Anchor:',
               scoresText([item.current]),
               'Preceding series:',
               scoresText(item.series),
               `Requested window: ${item.requestedWindow.startDate} through ${item.requestedWindow.endDate}`,
-              ...(item.previousAnchorDate
+              ...(item.previousAnchorDate && item.previousAnchorDate !== range?.previousAnchorDate
                 ? [
                     `Previous anchor date: ${item.previousAnchorDate}. Call epss_get_timeseries with ${JSON.stringify({ cves: [item.current.cve], date: item.previousAnchorDate })} for the preceding window; its snapshot may be unavailable.`,
                   ]

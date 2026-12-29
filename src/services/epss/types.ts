@@ -48,6 +48,19 @@ export interface BatchInput {
   cves: readonly string[];
   date?: string;
 }
+/** Optional range and calendar sampling for history lookups. */
+export interface HistoryInput extends BatchInput {
+  interval?: 'day' | 'week' | 'month';
+  startDate?: string;
+}
+/** Inclusive dates checked for every valid CVE in the current batch. */
+export interface HistoryRange {
+  anchorDate: string;
+  coveredFrom: string;
+  interval: NonNullable<HistoryInput['interval']>;
+  previousAnchorDate?: string;
+  startDate: string;
+}
 /** Anchor and preceding observations, before derived history policy. */
 export interface RawTimeseriesItem {
   current: Score;
@@ -61,9 +74,11 @@ export interface ScoresResult extends BatchAccounting {
 }
 /** Raw normalized history response. */
 export interface TimeseriesResult extends BatchAccounting {
+  coverageThrough: string;
   items: RawTimeseriesItem[];
   notices: string[];
   provenance: Provenance;
+  range?: HistoryRange;
 }
 /** Inclusive discovery bounds and candidate paging. */
 export interface ThresholdInput {
@@ -75,11 +90,12 @@ export interface ThresholdInput {
   minEpss?: number;
   minPercentile?: number;
   offset?: number;
+  sort?: 'epss' | 'cve';
   year?: number;
 }
 /** One upstream candidate page. */
 export interface ThresholdResult {
-  filters: ThresholdInput;
+  filters: ThresholdInput & Required<Pick<ThresholdInput, 'sort'>>;
   notices: string[];
   pagination: {
     offset: number;

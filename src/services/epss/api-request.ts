@@ -6,11 +6,12 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { httpErrorFromResponse } from '@cyanheads/mcp-ts-core/utils';
 import { checkSignal, localValidationError } from './errors.js';
 
-/** Read an API response under one ten-second header/body deadline. */
+/** Allow 20 seconds for candidate pages and 10 for CVE batches, including body reads. */
 export async function requestApi(url: string, signal: AbortSignal, date?: string): Promise<string> {
   const controller = new AbortController();
   const attemptSignal = AbortSignal.any([signal, controller.signal]);
-  const timer = setTimeout(() => controller.abort(), 10000);
+  const timeoutMs = new URL(url).searchParams.has('cve') ? 10000 : 20000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let rejectAbort: () => void = () => {};
   const aborted = new Promise<never>((_resolve, reject) => {

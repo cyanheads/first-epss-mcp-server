@@ -199,7 +199,7 @@ export const epssPrioritizeCves = tool('epss_prioritize_cves', {
           const cvssBaseScore = severity.get(entry.cve);
           return {
             ...entry,
-            guidance: `${entry.guidance.replace('epss_get_scores', 'epss_prioritize_cves')} Retain the original cves entries, cvssBaseScore when supplied, and the same severityThreshold and likelihood policy when retrying.`,
+            guidance: `${entry.guidance.replaceAll('epss_get_scores', 'epss_prioritize_cves')} Retain the original cves entries, cvssBaseScore when supplied, and the same severityThreshold and likelihood policy when retrying.`,
             ...(cvssBaseScore === undefined ? {} : { cvssBaseScore }),
           };
         }),

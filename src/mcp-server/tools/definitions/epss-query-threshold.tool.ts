@@ -14,6 +14,7 @@ import {
   scoreSchema,
 } from '../schemas.js';
 
+const sortSchema = z.enum(['epss', 'cve']);
 const filterShape = {
   minEpss: probabilitySchema.optional().describe('Inclusive minimum EPSS probability.'),
   maxEpss: probabilitySchema.optional().describe('Inclusive maximum EPSS probability.'),
@@ -29,7 +30,7 @@ const filterShape = {
     .min(1999)
     .optional()
     .describe(
-      'Exact CVE year from 1999 through the current UTC year; candidate pages may contain no matches.',
+      'Exact CVE year from 1999 through the current UTC year plus one. Candidate pages may contain no matches.',
     ),
   addedWithinDays: z
     .number()
@@ -46,10 +47,15 @@ const filterShape = {
 /** Discover one candidate page; exact-year totals remain unknown. */
 export const epssQueryThreshold = tool('epss_query_threshold', {
   description:
-    'Discover CVEs using inclusive EPSS or percentile bounds, CVE year or dataset-addition recency; filters intersect and at least one is required. Omit date when using addedWithinDays. Examine one candidate page in the upstream FIRST order, which is not ranked by EPSS, so the first page does not hold the highest scores. Every matching record from the examined candidate page is returned up to the applied limit (default 100, max 10000). Year filtering can return an empty page with nextOffset; candidateTotal is a broad-query total, not an exact-year total. Continue with the same filters, applied limit and nextOffset (offset + examinedCount). Use the returned score date except for recency queries, which stay undated and may shift as the live dataset changes.',
+    'Discover CVEs using inclusive EPSS or percentile bounds, CVE year or dataset-addition recency. Filters intersect and at least one is required. Highest EPSS comes first by default. Ties can repeat or omit CVEs across ranked pages, so use sort="cve" from offset 0 for exhaustive walks. Each page returns all distinct matches from the examined candidates (default 100, max 10000). Year filtering can return an empty page with nextOffset. candidateTotal counts candidates before year filtering. Continue with the same sort, filters, applied limit and nextOffset (offset + examinedCount). Pin the returned score date except with addedWithinDays, which requires omitting date on every page and can shift as the live dataset changes.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     ...filterShape,
+    sort: sortSchema
+      .default('epss')
+      .describe(
+        'Candidate order. Use epss for descending probability or cve for exhaustive ID-order paging.',
+      ),
     limit: z
       .number()
       .int()
@@ -71,6 +77,7 @@ export const epssQueryThreshold = tool('epss_query_threshold', {
     filters: z
       .object({
         ...filterShape,
+        sort: sortSchema.describe('Applied candidate order.'),
         limit: z.number().optional().describe('Applied candidate page limit.'),
         offset: z.number().optional().describe('Applied candidate offset.'),
       })
@@ -79,7 +86,10 @@ export const epssQueryThreshold = tool('epss_query_threshold', {
       .object({
         offset: z.number().int().describe('Candidate offset examined.'),
         limit: z.number().int().describe('Candidate page limit.'),
-        examinedCount: z.number().int().describe('Candidates examined before year filtering.'),
+        examinedCount: z
+          .number()
+          .int()
+          .describe('Candidate rows examined before deduplication and year filtering.'),
         returnedCount: z.number().int().describe('Records retained after filtering.'),
         candidateTotal: z.number().int().describe('Exact broad-query candidate count.'),
         total: z
@@ -114,6 +124,14 @@ export const epssQueryThreshold = tool('epss_query_threshold', {
         "Call epss_list_reference with topic='coverage', then call epss_query_threshold with ordered bounds or a year/addition filter.",
     },
     {
+      reason: 'invalid_year',
+      code: JsonRpcErrorCode.ValidationError,
+      thrownBy: 'service',
+      when: 'The CVE year exceeds the next UTC calendar year.',
+      retryable: false,
+      recovery: 'Use an integer CVE year from 1999 through the current UTC year plus one.',
+    },
+    {
       reason: 'upstream_shape',
       code: JsonRpcErrorCode.SerializationError,
       thrownBy: 'service',
@@ -136,6 +154,7 @@ export const epssQueryThreshold = tool('epss_query_threshold', {
     const { notices, ...result } = await getEpssService().queryThreshold(
       {
         limit,
+        sort: input.sort,
         offset: input.offset,
         ...(input.minEpss === undefined ? {} : { minEpss: input.minEpss }),
         ...(input.maxEpss === undefined ? {} : { maxEpss: input.maxEpss }),
@@ -154,8 +173,8 @@ export const epssQueryThreshold = tool('epss_query_threshold', {
       const scoreDate = result.provenance.scoreDates[0];
       notices.push(
         result.filters.addedWithinDays === undefined
-          ? `Call epss_query_threshold with the same filters and limit, date=${scoreDate}, offset=${nextOffset}.`
-          : `Call epss_query_threshold with the same filters, limit=${limit} and offset=${nextOffset}; omit date to keep addedWithinDays active. The live dataset can change between pages.`,
+          ? `Call epss_query_threshold with the same filters and limit, date=${scoreDate}, offset=${nextOffset}, sort=${result.filters.sort}.`
+          : `Call epss_query_threshold with the same filters, limit=${limit} and offset=${nextOffset}; omit date to keep addedWithinDays active. Keep sort=${result.filters.sort}. The live dataset can change between pages.`,
       );
     }
     if (notices.length) ctx.enrich.notice(notices.join('\n'));
@@ -174,7 +193,7 @@ function formatThreshold(result: Omit<ThresholdResult, 'notices'>): ContentBlock
         scoresText(result.scores),
         '## Applied filters',
         `minEpss: ${f.minEpss ?? 'unset'}; maxEpss: ${f.maxEpss ?? 'unset'}; minPercentile: ${f.minPercentile ?? 'unset'}; maxPercentile: ${f.maxPercentile ?? 'unset'}`,
-        `year: ${f.year ?? 'unset'}; addedWithinDays: ${f.addedWithinDays ?? 'unset'}; date: ${f.date ?? 'latest available'}; limit: ${f.limit ?? 100}; offset: ${f.offset ?? 0}`,
+        `year: ${f.year ?? 'unset'}; addedWithinDays: ${f.addedWithinDays ?? 'unset'}; date: ${f.date ?? 'latest available'}; limit: ${f.limit ?? 100}; offset: ${f.offset ?? 0}; sort: ${f.sort}`,
         '## Candidate pagination',
         `offset: ${p.offset}; limit: ${p.limit}; examinedCount: ${p.examinedCount}; returnedCount: ${p.returnedCount}; candidateTotal: ${p.candidateTotal}; total: ${p.total === null ? 'null' : p.total}; totalRelation: ${p.totalRelation}; hasMore: ${p.hasMore}; nextOffset: ${p.nextOffset ?? 'none'}`,
         provenanceText(result.provenance),

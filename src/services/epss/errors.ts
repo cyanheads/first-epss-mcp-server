@@ -5,6 +5,7 @@
 import { JsonRpcErrorCode, McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
 
 const trustedErrors = new WeakSet<McpError>();
+const comparisonRetry = 'Retry the comparison later. Both daily files must be available.';
 /** Mark only errors authored by this service as safe to retain verbatim. */
 export function trustedError(error: McpError): McpError {
   trustedErrors.add(error);
@@ -15,7 +16,7 @@ export function localValidationError(...args: Parameters<typeof validationError>
   return trustedError(validationError(args[0], { ...args[1], retryable: false }));
 }
 /** Throw a classified cancellation/deadline without exposing the abort reason. */
-export function checkSignal(signal: AbortSignal): void {
+export function checkSignal(signal: AbortSignal, endpoint: 'scores' | 'snapshot' = 'scores'): void {
   if (!signal.aborted) return;
   const deadline = signal.reason instanceof Error && signal.reason.name === 'TimeoutError';
   throw new McpError(
@@ -25,15 +26,20 @@ export function checkSignal(signal: AbortSignal): void {
       retryable: false,
       errorSource: deadline ? 'FetchSignalTimeout' : 'FetchAborted',
       recovery: {
-        hint: deadline
-          ? 'Retry with fewer CVEs or a smaller query limit.'
-          : 'Call the same tool again only if the result is still needed.',
+        hint: !deadline
+          ? 'Call the same tool again only if the result is still needed.'
+          : endpoint === 'snapshot'
+            ? comparisonRetry
+            : 'Retry with fewer CVEs or a smaller query limit.',
       },
     },
   );
 }
 /** Keep only safe classification and retry accounting from framework errors. */
-export function safeError(error: unknown, endpoint: 'scores' | 'model_header'): McpError {
+export function safeError(
+  error: unknown,
+  endpoint: 'scores' | 'model_header' | 'snapshot',
+): McpError {
   const code = error instanceof McpError ? error.code : JsonRpcErrorCode.ServiceUnavailable;
   const trusted = error instanceof McpError && trustedErrors.has(error);
   const data: Record<string, unknown> = { endpoint };
@@ -58,6 +64,8 @@ export function safeError(error: unknown, endpoint: 'scores' | 'model_header'): 
         'pacer_shed',
         'retry_deadline_exceeded',
         'invalid_filter_combination',
+        'invalid_year',
+        'invalid_history_range',
         'snapshot_unavailable',
       ].includes(String(error.data?.reason))
     )
@@ -88,6 +96,17 @@ export function safeError(error: unknown, endpoint: 'scores' | 'model_header'): 
       "Call epss_list_reference with topic='coverage', then call epss_query_threshold with ordered bounds or a year/addition filter.";
   if (data.reason === 'snapshot_unavailable')
     hint = 'Call the same tool with another date or omit date for latest available data.';
+  if (endpoint === 'snapshot') {
+    if (code === JsonRpcErrorCode.Timeout || code === JsonRpcErrorCode.ServiceUnavailable)
+      hint = comparisonRetry;
+    if (data.reason === 'snapshot_unavailable')
+      hint = 'Choose date and days so that FIRST publishes both daily files.';
+  }
+  const operation = {
+    scores: 'score request',
+    model_header: 'model metadata request',
+    snapshot: 'snapshot request',
+  }[endpoint];
   const recovery = trusted ? error.data?.recovery : undefined;
   const authoredHint =
     recovery && typeof recovery === 'object' && 'hint' in recovery ? recovery.hint : undefined;
@@ -97,7 +116,7 @@ export function safeError(error: unknown, endpoint: 'scores' | 'model_header'): 
       code,
       trusted
         ? error.message
-        : `FIRST EPSS ${endpoint === 'scores' ? 'score request' : 'model metadata request'} failed${typeof data.status === 'number' ? ` (HTTP ${data.status})` : ''}.`,
+        : `FIRST EPSS ${operation} failed${typeof data.status === 'number' ? ` (HTTP ${data.status})` : ''}.`,
       data,
     ),
   );

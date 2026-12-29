@@ -6,13 +6,28 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { requestApi } from '@/services/epss/api-request.js';
 
-const url = 'https://api.first.org/data/v1/epss?date=2026-10-17';
+const url = 'https://api.first.org/data/v1/epss?date=2026-10-17&cve=CVE-2026-1234';
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
 describe('FIRST API exchange', () => {
+  it.each(['&sort=-epss', ''])('allows 20 seconds for a candidate page %s', async (sort) => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    vi.stubGlobal('fetch', async () => new Response(new ReadableStream({ cancel })));
+    const operation = requestApi(
+      `https://api.first.org/data/v1/epss?q=2024&offset=0${sort}`,
+      new AbortController().signal,
+    );
+    const rejection = expect(operation).rejects.toMatchObject({ code: JsonRpcErrorCode.Timeout });
+    await vi.advanceTimersByTimeAsync(19999);
+    expect(cancel).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await rejection;
+    expect(cancel).toHaveBeenCalledOnce();
+  });
   it.each([200, 422])(
     'times out a stalled %s body as a retryable attempt failure',
     async (status) => {

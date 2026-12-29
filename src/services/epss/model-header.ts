@@ -77,12 +77,12 @@ async function publicHeaderUrl(url: URL, signal: AbortSignal): Promise<void> {
     throw new Error('Model-header address is not public.');
 }
 
-async function waitForSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  checkSignal(signal);
+/** Interrupt a pending read or resolver wait when its owner cancels. */
+export async function waitForSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  // An already-aborted reader can still reject. Attach both handlers before settling.
   let abort: () => void = () => {};
   try {
     return await Promise.race([
-      promise,
       new Promise<never>((_resolve, reject) => {
         abort = () => {
           try {
@@ -91,8 +91,10 @@ async function waitForSignal<T>(promise: Promise<T>, signal: AbortSignal): Promi
             reject(error);
           }
         };
-        signal.addEventListener('abort', abort, { once: true });
+        if (signal.aborted) abort();
+        else signal.addEventListener('abort', abort, { once: true });
       }),
+      promise,
     ]);
   } finally {
     signal.removeEventListener('abort', abort);
@@ -172,6 +174,66 @@ async function readFirstLine(
   }
 }
 
+/** Follow only validated public score URLs. The caller owns body consumption and cleanup. */
+export async function openScoreFile(
+  sourceUrl: string,
+  ctx: Context,
+  signal: AbortSignal,
+  deadline: number,
+  route?: (url: URL) => string | undefined,
+) {
+  let url = new URL(sourceUrl);
+  let response: Response | undefined;
+  for (let hop = 0; hop <= 5; hop++) {
+    await publicHeaderUrl(url, signal);
+    const redirectDate = route?.(url);
+    if (redirectDate) return { redirectDate };
+    try {
+      response = await fetchWithTimeout(url, Math.max(1, deadline - Date.now()), ctx, {
+        signal,
+        redirect: 'manual',
+        errorBodyLimit: 0,
+        errorHeaders: ['location'],
+        expectedStatuses: redirectStatuses,
+      });
+      break;
+    } catch (error) {
+      checkSignal(signal);
+      if (
+        !(error instanceof McpError) ||
+        !redirectStatuses.includes(Number(error.data?.status)) ||
+        hop === 5
+      )
+        throw error;
+      const headers = error.data?.headers;
+      const location =
+        headers && typeof headers === 'object' && 'location' in headers
+          ? headers.location
+          : undefined;
+      if (typeof location !== 'string') throw new Error('Missing model-header redirect location.');
+      url = new URL(location, url);
+    }
+  }
+  return { body: response?.body };
+}
+
+/** Parse the model and UTC score date shared by current and dated CSV files. */
+export function parseModelHeader(header: string): HeaderMetadata {
+  const version = /(?:^|[#,\s])model_version\s*:\s*([^,\s]+)/.exec(header)?.[1];
+  const timestamp = /(?:^|[#,\s])score_date\s*:\s*([^,\s]+)/.exec(header)?.[1];
+  const date = timestamp?.slice(0, 10);
+  if (
+    !version ||
+    !/^v\d{4}\.\d{2}\.\d{2}$/.test(version) ||
+    !date ||
+    !isCalendarDate(date) ||
+    !timestamp ||
+    !Number.isFinite(Date.parse(timestamp))
+  )
+    throw new Error('Invalid model-header comment.');
+  return { scoreDate: date, modelVersion: version };
+}
+
 async function downloadHeader(
   sourceUrl: string,
   ctx: Context,
@@ -185,53 +247,11 @@ async function downloadHeader(
   );
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
-    let url = new URL(sourceUrl);
-    let response: Response | undefined;
-    for (let hop = 0; hop <= 5; hop++) {
-      await publicHeaderUrl(url, signal);
-      try {
-        response = await fetchWithTimeout(url, Math.max(1, deadline - Date.now()), ctx, {
-          signal,
-          redirect: 'manual',
-          errorBodyLimit: 0,
-          errorHeaders: ['location'],
-          expectedStatuses: redirectStatuses,
-        });
-        break;
-      } catch (error) {
-        checkSignal(signal);
-        if (
-          !(error instanceof McpError) ||
-          !redirectStatuses.includes(Number(error.data?.status)) ||
-          hop === 5
-        )
-          throw error;
-        const headers = error.data?.headers;
-        const location =
-          headers && typeof headers === 'object' && 'location' in headers
-            ? headers.location
-            : undefined;
-        if (typeof location !== 'string')
-          throw new Error('Missing model-header redirect location.');
-        url = new URL(location, url);
-      }
-    }
-    if (!response?.body) throw new Error('Missing model-header stream.');
-    reader = response.body.getReader();
+    const { body } = await openScoreFile(sourceUrl, ctx, signal, deadline);
+    if (!body) throw new Error('Missing model-header stream.');
+    reader = body.getReader();
     const header = await readFirstLine(reader, signal);
-    const version = /(?:^|[#,\s])model_version\s*:\s*([^,\s]+)/.exec(header)?.[1];
-    const timestamp = /(?:^|[#,\s])score_date\s*:\s*([^,\s]+)/.exec(header)?.[1];
-    const date = timestamp?.slice(0, 10);
-    if (
-      !version ||
-      !/^v\d{4}\.\d{2}\.\d{2}$/.test(version) ||
-      !date ||
-      !isCalendarDate(date) ||
-      !timestamp ||
-      !Number.isFinite(Date.parse(timestamp))
-    )
-      throw new Error('Invalid model-header comment.');
-    return { scoreDate: date, modelVersion: version };
+    return parseModelHeader(header);
   } finally {
     clearTimeout(timer);
     controller.abort();
@@ -249,6 +269,14 @@ export class ModelHeaderCache {
     string,
     { controller: AbortController; promise: Promise<HeaderMetadata>; waiters: number }
   >();
+
+  /** Previously verified interior dates can contradict a schedule inferred from the endpoints. */
+  *between(start: string, end: string): Iterable<HeaderMetadata> {
+    const now = Date.now();
+    for (const { value, expires } of this.cached.values()) {
+      if (expires > now && value.scoreDate > start && value.scoreDate < end) yield value;
+    }
+  }
 
   /** Resolve metadata without allowing one waiter to cancel another's download. */
   async get(ctx: Context, signal: AbortSignal, scoreDate?: string): Promise<HeaderMetadata> {

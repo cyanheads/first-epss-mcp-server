@@ -72,7 +72,7 @@ export const scoreSchema = z
     modelVersionSource: z
       .enum(['csv_header', 'published_schedule', 'unavailable'])
       .describe(
-        'csv_header: verified metadata; published_schedule: inferred; unavailable: unknown.',
+        'csv_header is verified for this date. published_schedule is inferred, including history through a consistent verified anchor. unavailable means unknown.',
       ),
   })
   .describe('Daily exploitation forecast and model attribution.');
