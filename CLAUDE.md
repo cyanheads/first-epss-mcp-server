@@ -4,15 +4,15 @@
 
 **Version:** 0.4.0
 
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
 
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
 
 Read `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` first for framework APIs, builders, Context, errors, configuration, and exports. [docs/design.md](docs/design.md) records the server's domain contracts, decisions, and primary-source evidence.
 
 ## Scope
 
-Five read-only tools expose FIRST EPSS scores, daily history, threshold discovery, prioritization with caller-supplied CVSS base severity, and static reference guidance. One published Agent Skill, `skills/first-epss-guide/SKILL.md`, is served as `skill://` resources via `createApp({ skills: 'skills' })`; there are no other resources, prompts, apps, or user-data stores. Every gate and identifier claim in the skill is verified against live behavior — re-check it when tool behavior changes. FIRST is keyless; no server-specific environment variables are required. Standard framework configuration selects stdio or Streamable HTTP and optional HTTP authentication.
+Six read-only tools expose FIRST EPSS scores, history by date range, ranked discovery, snapshot comparisons, prioritization with caller-supplied CVSS base severity, and static reference guidance. One published Agent Skill, `skills/first-epss-guide/SKILL.md`, is served as `skill://` resources via `createApp({ skills: 'skills' })`; there are no other resources, prompts, apps, or user-data stores. Every gate and identifier claim in the skill is verified against live behavior — re-check it when tool behavior changes. FIRST is keyless; no server-specific environment variables are required. Standard framework configuration selects stdio or Streamable HTTP and optional HTTP authentication.
 
 Package/install identity is `@cyanheads/first-epss-mcp-server`; registry identity is `io.github.cyanheads/first-epss-mcp-server`. Display/machine identity is `first-epss-mcp-server`, including `createApp()` name/title, plugin names, Docker, and the `.mcpb` filename.
 
@@ -24,9 +24,9 @@ Package/install identity is `@cyanheads/first-epss-mcp-server`; registry identit
 - **Secrets in env vars only** — never hardcoded.
 - **Cut noise.** No speculative abstractions, fallback facts, or guards for states already ruled out by validated schemas.
 - **Preserve unknowns.** Missing EPSS is not zero risk; missing CVSS is not low severity. Probability and percentile are different metrics. Model changes alone do not establish new vulnerability evidence.
-- **Preserve bounded work.** Scores/prioritization process 500 unique CVEs; history processes 50; the submission ceiling is 5,000 entries. The caller's batch cap and threshold `limit` (default 100, clamped to 10,000) are the only page boundaries — return every processed entry and every examined match, with complete `deferredCves`. Resume with the original submission, returned date, original severity/policy and `nextBatchOffset` as `batchOffset`.
+- **Preserve bounded work.** Scores/prioritization process 500 unique CVEs; history processes 50; the submission ceiling is 5,000 entries. Return every processed entry and distinct examined match, with complete `deferredCves`. Threshold `limit` defaults to 100 candidates and clamps to 10,000. Range history has a separate 40-request budget and `range.previousAnchorDate` cursor. Snapshot comparisons page by match, with a default of 25 and a maximum of 10,000. Resume with the original submission, returned date, original severity/policy and `nextBatchOffset` as `batchOffset`.
 - **Close the loop on issues.** Follow the authorized workflow's issue-update and closure steps, describing the concrete change for future readers.
-- **Candidate continuation.** Threshold discovery retains every matching record from the examined candidate page in upstream candidate order and sets `nextOffset = offset + examinedCount` when `hasMore` is true. Preserve the actual `examinedCount`; an empty year-filtered page advances across every inspected candidate. Keep every recency page undated; other queries pin to the returned score date.
+- **Candidate continuation.** Threshold discovery ranks by EPSS unless `sort: "cve"` selects ID order. It collapses identical ranked repeats and recovers a full repeated page in ID order. It counts raw candidates and sets `nextOffset = offset + examinedCount` when `hasMore` is true. Preserve the actual `examinedCount`; an empty year-filtered page advances across every inspected candidate. Keep every recency page undated; other queries pin to the returned score date.
 - **Literal accounting and completion.** Malformed identifiers render as Markdown-escaped JSON string literals to preserve embedded whitespace/control bytes; canonical CVEs stay plain. Exhausted batch/candidate offsets report completion; empty exact-year pages describe only that page. Threshold positive safe-integer limits above 10,000 clamp before the service call and disclose requested/applied values.
 
 ## Patterns
@@ -37,7 +37,8 @@ Use the real definitions in `src/mcp-server/tools/definitions/` as examples:
 |:---|:---|
 | `epss-get-scores.tool.ts` | Service call, inline error contract, notice enrichment, complete formatted accounting/provenance |
 | `epss-get-timeseries.tool.ts` | Exact-date history, missing baselines, model-boundary caveats |
-| `epss-query-threshold.tool.ts` | Candidate pagination and exact local CVE-year filtering |
+| `epss-query-threshold.tool.ts` | Ranked or exhaustive candidate pagination and exact local CVE-year filtering |
+| `epss-find-movers.tool.ts` | Compare complete daily files and page signed changes with decimal precision |
 | `epss-prioritize-cves.tool.ts` | Explicit likelihood/severity policy with unknown severity kept separate |
 | `epss-list-reference.tool.ts` | Static source-linked reference without network access |
 
@@ -47,18 +48,19 @@ All definitions are exported through `definitions/index.ts` and registered in `s
 
 Handlers use `ctx.enrich.notice(text)` for success caveats (a blockquote in `content[]`, the raw text in `structuredContent.notice`) and `ctx.fail(reason)` for declared tool errors. The service threads `ctx.signal` through pacing, retries, body consumption, and model-header reads.
 
-`upstream_shape` means invalid/inconsistent upstream data, never an ordinary missing CVE. `invalid_filter_combination` rejects absent/inverted query bounds or dated recency queries; `conflicting_cvss` rejects duplicate CVEs with differing severity inputs. Preserve framework timeout, cancellation, rate-limit, and HTTP classifications while projecting only safe error fields. Never expose raw response bodies or causes.
+`upstream_shape` means invalid/inconsistent upstream data, never an ordinary missing CVE. `invalid_history_range` covers inverted history dates and comparison dates before coverage. `invalid_year` rejects years beyond the next UTC year. `invalid_filter_combination` rejects absent/inverted query bounds or dated recency queries; `conflicting_cvss` rejects duplicate CVEs with differing severity inputs. Preserve framework timeout, cancellation, rate-limit, and HTTP classifications while projecting only safe error fields. Never expose raw response bodies or causes.
 
-The metadata cache holds public header data only. A failed metadata read can leave usable scores with a notice; caller cancellation and the whole-call deadline still fail the request.
+The metadata cache holds public header data only. Snapshot comparisons use a separate cache of at most two parsed files. A failed metadata read can leave usable scores with a notice; caller cancellation and the whole-call deadline still fail the request.
 
 ## Structure
 
 | Path | Purpose |
 |:---|:---|
-| `src/index.ts` | Register five tools; initialize/dispose the service |
+| `src/index.ts` | Register six tools; initialize/dispose the service |
 | `src/mcp-server/tools/definitions/` | Tool definitions and public registration barrel |
 | `src/mcp-server/tools/{format,history,prioritization-conflicts,schemas}.ts` | Text output, exact-date policy, conflict diagnostics, described schemas |
-| `src/services/epss/epss-service.ts` | FIRST requests, pacing, retries, chunking, attribution |
+| `src/services/epss/{epss-service,call-deadline,lookup-batch,threshold}.ts` | FIRST requests, pacing, bounded history, attribution and ranked paging |
+| `src/services/epss/{movers,snapshot}.ts` | Bounded daily file reads and comparison |
 | `src/services/epss/model-header.ts` | Bounded CSV-header reader and public metadata cache |
 | `src/services/epss/{normalization,errors,types,index}.ts` | IDs/dates/models, safe errors, service contracts/barrel |
 | `tests/` | Tool, service, integration, and bundle-script tests |

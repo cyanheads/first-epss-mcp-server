@@ -1,6 +1,6 @@
 # first-epss-mcp-server - Directory Structure
 
-Generated on: 2026-12-23 19:28:14
+Generated on: 2026-12-29 04:07:02
 
 ```text
 first-epss-mcp-server/
@@ -140,7 +140,6 @@ first-epss-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -154,6 +153,7 @@ first-epss-mcp-server/
 │   │   │   └── definitions/
 │   │   └── tools/
 │   │       ├── definitions/
+│   │       │   ├── epss-find-movers.tool.ts
 │   │       │   ├── epss-get-scores.tool.ts
 │   │       │   ├── epss-get-timeseries.tool.ts
 │   │       │   ├── epss-list-reference.tool.ts
@@ -167,18 +167,28 @@ first-epss-mcp-server/
 │   ├── services/
 │   │   └── epss/
 │   │       ├── api-request.ts
+│   │       ├── call-deadline.ts
 │   │       ├── epss-service.ts
 │   │       ├── errors.ts
 │   │       ├── index.ts
+│   │       ├── lookup-batch.ts
 │   │       ├── model-header.ts
+│   │       ├── movers.ts
 │   │       ├── normalization.ts
-│   │       └── types.ts
+│   │       ├── snapshot.ts
+│   │       ├── threshold.ts
+│   │       ├── types.ts
+│   │       └── year.ts
 │   └── index.ts
 ├── tests/
 │   ├── fuzz/
 │   ├── integration/
 │   │   ├── epss-contract.int.test.ts
-│   │   └── epss-priority-conflicts.int.test.ts
+│   │   ├── epss-find-movers.int.test.ts
+│   │   ├── epss-priority-conflicts.int.test.ts
+│   │   ├── form-inputs.int.test.ts
+│   │   ├── history-range.int.test.ts
+│   │   └── threshold.int.test.ts
 │   ├── prompts/
 │   ├── resources/
 │   ├── scripts/

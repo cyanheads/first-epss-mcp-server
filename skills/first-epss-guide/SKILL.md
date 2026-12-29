@@ -1,10 +1,10 @@
 ---
 name: first-epss-guide
-description: Gates and workflows for the epss_* tools (FIRST EPSS). When EPSS answers a question and when an NVD or KEV source must, where score dates and offsets come from, when batch and candidate paging is done, why discovery pages are not EPSS-ranked, and how to tell a model change from real score movement. Use when triaging a CVE list or scanner export, explaining an EPSS change, or finding high-likelihood or newly added CVEs.
+description: Use the epss_* tools for FIRST EPSS triage, score history, threshold searches and changes between daily snapshots. Covers when to consult NVD or KEV, how to resume a partial range, how to avoid losing tied scores across pages, and when a model change limits what movement can tell you.
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -22,8 +22,10 @@ EPSS is a likelihood forecast and nothing else. No epss_* tool retrieves CVSS (e
 | Score date | each row's `date`; `provenance.scoreDates` | Omitting `date` returns the latest published day, which can be the previous UTC day. Read `date` before calling anything "today's score". |
 | `nextBatchOffset` | previous batch response | Present only while work remains. |
 | `pagination.nextOffset` | previous epss_query_threshold response | A candidate position, not a count of matches. |
-| `previousAnchorDate` | each epss_get_timeseries item | Anchor for the adjacent earlier 30-day window. |
-| `modelVersion`, `modelVersionSource` | each row | `csv_header` is verified, `published_schedule` is inferred, `unavailable` is unknown. |
+| `previousAnchorDate` | each default epss_get_timeseries item | Anchor for the adjacent earlier window. |
+| `range.previousAnchorDate` | epss_get_timeseries with a start date | Next unexamined date for this CVE batch. |
+| `nextOffset` | epss_find_movers response | Position among changes that meet the filters. Keep the returned `date`. |
+| `modelVersion`, `modelVersionSource` | API score rows | `csv_header` is verified, `published_schedule` is inferred, `unavailable` is unknown. |
 
 ## Gates
 
@@ -35,16 +37,16 @@ EPSS is a likelihood forecast and nothing else. No epss_* tool retrieves CVSS (e
 
 **While paging**
 
-4. **A batch is done when `nextBatchOffset` is absent.** Every processed entry in the current page is returned (up to 500 for scores and prioritization, 50 for timeseries), and `deferredCves` lists every remaining unqueried ID. Take the continuation `date` from the first response's `provenance.scoreDates`, so a run that crosses FIRST's daily publish stays on one snapshot.
+4. **A batch is done when `nextBatchOffset` is absent.** Every processed entry in the current page is returned (up to 500 for scores and prioritization, 50 for timeseries), and `deferredCves` lists every remaining unqueried ID. Pin the next CVE batch to `range.anchorDate` for a range or `provenance.scoreDates[0]` for a single snapshot. If no date comes back, retain an explicit date. An undated lookup with no returned date cannot pin a snapshot.
 5. **A year-filtered search is done when `hasMore` is false.** The first pages can have no exact-year matches because FIRST's candidate search also matches those digits elsewhere in the ID. When `nextOffset` is present, keep the filters and applied `limit` (default 100, max 10,000). Use the returned score date unless the query uses `addedWithinDays` (gate 8).
 
 **Before drawing a conclusion**
 
-6. **Treat a missing score as unknown, never zero.** EPSS v1 snapshots from 2021-04-14 through 2022-02-03 cover CVE IDs from 2017 onward. If a pre-2017 CVE is `not_returned` on a v1 date, retry on or after 2022-02-04, when v2 began publishing. For other omissions, check the CVE record before drawing conclusions.
-7. **Discovery pages are not EPSS-ranked.** FIRST currently returns candidates in descending CVE-ID string order (CVE-2026-8037 before CVE-2026-39987) whatever ordering is requested, so the first page does not hold the top scorers. To rank, raise `minEpss` (or `minPercentile`) until `candidateTotal` is small enough to page through, collect every page, and sort locally.
+6. **Treat a missing score as unknown, never zero.** EPSS v1 snapshots from 2021-04-14 through 2022-02-03 cover CVE IDs from 2017 onward. If a pre-2017 CVE is `not_returned` on a v1 date, retry on or after 2022-02-04, when v2 began publishing. Otherwise check the CVE record. An ID can be new, rejected or nonexistent. Try an earlier date for a dropped CVE. If scoring started after a requested snapshot, try a later date or omit it.
+7. **Choose the order before paging.** Default EPSS ranking is useful for a shortlist. FIRST can repeat or omit tied CVEs across ranked pages, even with a fixed date. For a complete walk, start at offset zero with `sort: "cve"` and keep that order. Deduplicating ranked pages cannot recover missing IDs.
 8. **Omit `date` on every `addedWithinDays` page.** The combination fails with `invalid_filter_combination`. Continue with the same filters, applied `limit`, and `nextOffset` as `offset`, including after an empty exact-year page. Candidates can shift between calls as the live dataset changes.
 9. **Check model boundaries before explaining score movement.** If `crossesModelBoundary` is true, use `modelBoundariesCrossed` for the exact transition date or `modelBoundaryEvidence` for the interval. A transition can affect scores. Check the percentile series too, since the score and the rank can move differently.
-10. **Check for incomplete boundary coverage.** `modelBoundaryCoverageThrough` dates the published schedule. Beyond it, verified headers can show a change between endpoints. Equal endpoint versions can hide an intervening change, so preserve the uncertainty when `modelBoundaryCoverageIncomplete` is present.
+10. **Check how model coverage was established.** History can extend `published_schedule` inference through a matching verified anchor. That assumes no unreported switch and rollback. A `csv_header` verifies only its own date. Preserve uncertainty where `modelBoundaryCoverageIncomplete` is present.
 11. **Compare `modelVersion` before comparing scores from two dates.** If the versions differ, the difference mixes model change with any real movement. Report it that way, not as a trend.
 
 ## Workflows
@@ -58,13 +60,17 @@ EPSS is a likelihood forecast and nothing else. No epss_* tool retrieves CVSS (e
 
 ### Explain how a CVE's likelihood changed
 
-1. Call epss_get_timeseries anchored on the end of the period (omit `date` for now).
-2. For more than 30 days, call again with each item's `previousAnchorDate`. The windows abut without overlap. If that snapshot is unavailable, step back a day.
-3. If `delta7d` or `delta30d` is missing, describe the observed series. Don't interpolate.
+1. Call epss_get_timeseries with the end date, or omit `date` for the latest snapshot. Supply `startDate` for a range. Weekly and monthly samples show the last observation in each period, so a reported daily peak can be absent from `series`.
+2. For a partial range, keep the same CVE batch, `startDate` and `interval`, and use `range.previousAnchorDate` as `date`. If it equals `startDate`, omit `startDate` and `interval` and use only `current` for that last day. For default windows use the item's `previousAnchorDate`. If a suggested snapshot is unavailable, record the gap and step back a day within the range.
+3. Check `current.date` before reporting a change. A dropped CVE may have only an earlier score. Merge partial pages by CVE and date. Keep the latest observation per calendar bucket and compare page peaks, including ties. Don't interpolate missing `delta7d` or `delta30d`.
 4. Apply gates 9–11 before attributing the change to anything.
+
+### Compare two snapshots without a CVE list
+
+Use epss_find_movers for endpoint changes and epss_get_timeseries for the path between them. Check both dates and `modelComparison` before interpreting a move. A CVE present on only one date counts as added or dropped and has no comparable change. Keep the returned later date and filters when paging. Read the decimal strings numerically. A change of 0.1 is ten percentage points.
 
 ### Find candidates
 
-- **High likelihood now:** a `minEpss` or `minPercentile` bound. Page through everything when the order matters (gate 7).
+- **High likelihood now:** a `minEpss` or `minPercentile` bound. Use ranked order for a shortlist or ID order for a complete set (gate 7).
 - **Newly added to EPSS:** `addedWithinDays` with no `date` (gate 8).
 - **One CVE year:** `year` plus a score bound, paged until `hasMore` is false (gate 5).

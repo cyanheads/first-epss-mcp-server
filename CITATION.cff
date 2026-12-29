@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: first-epss-mcp-server
-abstract: "Look up FIRST EPSS exploitation scores and daily history, find CVEs by score threshold, and prioritize CVEs with caller-supplied CVSS via MCP. STDIO or Streamable HTTP."
+abstract: "Look up FIRST EPSS scores and history, compare daily snapshots, rank CVEs by probability, and prioritize fixes with caller-supplied CVSS via MCP. STDIO or Streamable HTTP."
 type: software
 authors:
   - family-names: Hand
