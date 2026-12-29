@@ -1,0 +1,416 @@
+/**
+ * @fileoverview Daily CSV comparison and metadata-only regression at the HTTP boundary.
+ * @module tests/integration/epss-find-movers.int.test
+ */
+import { gzipSync } from 'node:zlib';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { epssFindMovers } from '@/mcp-server/tools/definitions/epss-find-movers.tool.js';
+import { ModelHeaderCache, modelHeaderUrl } from '@/services/epss/model-header.js';
+import { findMovers } from '@/services/epss/movers.js';
+
+vi.mock('node:dns/promises', () => ({
+  lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+  resolve4: async () => ['93.184.216.34'],
+  resolve6: async () => [],
+}));
+
+const date = '2025-03-17';
+const comment = (day: string, model = 'v2025.03.14') =>
+  `#model_version:${model},score_date:${day}T12:00:21Z\n`;
+const request = vi.fn<(url: string | URL | Request, options?: RequestInit) => Response>();
+let clock = Date.parse('2026-06-01T00:00:00Z');
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  clock += 3600000;
+  vi.setSystemTime(clock);
+  request.mockReset();
+  vi.stubGlobal('fetch', request);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+it('reads only the first gzip line after a relative redirect even with invalid CSV rows', async () => {
+  request
+    .mockReturnValueOnce(
+      new Response(null, {
+        status: 302,
+        headers: { location: `epss_scores-${date}.csv.gz` },
+      }),
+    )
+    .mockReturnValueOnce(new Response(gzipSync(`${comment(date)}bad data`)));
+  await expect(
+    new ModelHeaderCache().get(createMockContext(), new AbortController().signal),
+  ).resolves.toEqual({ scoreDate: date, modelVersion: 'v2025.03.14' });
+  expect(request.mock.calls.map(([url]) => String(url))).toEqual([
+    modelHeaderUrl(),
+    modelHeaderUrl(date),
+  ]);
+});
+
+const earlier = '2025-03-10';
+it('offers a snapshot-specific recovery when the comparison deadline expires', async () => {
+  const controller = new AbortController();
+  controller.abort(new DOMException('Timer expired', 'TimeoutError'));
+  await expect(
+    findMovers(
+      epssFindMovers.input.parse({ date }),
+      createMockContext({ signal: controller.signal }),
+    ),
+  ).rejects.toMatchObject({
+    code: JsonRpcErrorCode.Timeout,
+    data: { retryable: false, recovery: { hint: expect.stringContaining('Both daily files') } },
+  });
+  expect(request).not.toHaveBeenCalled();
+});
+const columns = 'cve,epss,percentile\n';
+const files = () =>
+  request.mockImplementation((url) => {
+    switch (String(url)) {
+      case modelHeaderUrl():
+        return new Response(null, {
+          status: 302,
+          headers: { location: `epss_scores-${date}.csv.gz` },
+        });
+      case modelHeaderUrl(date):
+        return new Response(
+          gzipSync(
+            `${comment(date)}${columns}CVE-2024-1003,0.75,0.8\nCVE-2024-1001,0.30,0.7\nCVE-2024-1002,0.1,0.4\nCVE-2024-1005,0,0\nCVE-2023-9999,1,1\n`,
+          ),
+        );
+      case modelHeaderUrl(earlier):
+        return new Response(
+          `${comment(earlier, 'v2023.03.01')}${columns}CVE-2024-1005,0,0\r\nCVE-2024-1004,0.4,0.7\nCVE-2024-1002,0.2,0.6\nCVE-2024-1001,0.20,0.5\nCVE-2023-9999,0,0`,
+        );
+      default:
+        throw new Error('Unexpected snapshot URL');
+    }
+  });
+function run(input: Record<string, unknown>, signal?: AbortSignal) {
+  return runToolContract(epssFindMovers, input, { context: signal ? { signal } : {} });
+}
+type Result = Awaited<ReturnType<typeof run>>;
+function text(result: Result) {
+  return result.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('\n');
+}
+function success(result: Result) {
+  expect(result.isError, text(result)).not.toBe(true);
+  return epssFindMovers.output.parse(result.structuredContent);
+}
+function failure(result: Result, reason: string, hint: string) {
+  expect(result.isError).toBe(true);
+  expect(result.structuredContent).toMatchObject({
+    error: { data: { reason, recovery: { hint: expect.stringContaining(hint) } } },
+  });
+  expect(text(result)).toContain(reason);
+  expect(text(result)).toContain(hint);
+}
+
+it('pins latest, ranks tied changes by ID, and accounts for the filtered year before pagination', async () => {
+  files();
+  const result = await run({ year: 2024, limit: 1 });
+  expect(success(result)).toEqual({
+    date,
+    earlierDate: earlier,
+    modelVersion: 'v2025.03.14',
+    earlierModelVersion: 'v2023.03.01',
+    modelComparison: 'different',
+    days: 7,
+    minChange: 0.1,
+    direction: 'both',
+    year: 2024,
+    limit: 1,
+    offset: 0,
+    nextOffset: 1,
+    comparedCount: 3,
+    addedCount: 1,
+    droppedCount: 1,
+    totalCount: 2,
+    attribution: 'FIRST EPSS, generated by Empirical Security.',
+    movers: [
+      {
+        cve: 'CVE-2024-1001',
+        earlierEpss: '0.20',
+        laterEpss: '0.30',
+        earlierPercentile: '0.5',
+        laterPercentile: '0.7',
+        change: '0.1',
+      },
+    ],
+  });
+  for (const field of [
+    'FIRST EPSS, generated by Empirical Security.',
+    earlier,
+    date,
+    'v2025.03.14',
+    'v2023.03.01',
+    'different',
+    'days: 7, minChange: 0.1, direction: both, year: 2024',
+    'Compared: 3, added: 1, dropped: 1, total matches: 2',
+    'limit: 1, offset: 0, nextOffset: 1',
+    '| CVE-2024-1001 | 0.20 | 0.30 | 0.1 | 0.5 | 0.7 |',
+    'date=2025-03-17, offset=1',
+  ])
+    expect(text(result)).toContain(field);
+  const next = success(await run({ date, year: 2024, limit: 1, offset: 1 }));
+  expect(next.movers).toMatchObject([{ cve: 'CVE-2024-1002', change: '-0.1' }]);
+  expect(next).not.toHaveProperty('nextOffset');
+  const past = await run({ date, year: 2024, offset: 2 });
+  expect(success(past)).toMatchObject({ movers: [], totalCount: 2 });
+  expect(text(past)).toContain('Pagination complete');
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
+it('keeps both historical files hot after a latest lookup', async () => {
+  files();
+  success(await run({}));
+  const historical = '2025-03-09';
+  request.mockImplementation((url) => {
+    const day = String(url) === modelHeaderUrl(historical) ? historical : '2025-03-02';
+    expect(String(url)).toBe(modelHeaderUrl(day));
+    return new Response(`${comment(day)}${columns}CVE-2024-1001,0.1,0.6\nCVE-2024-1002,0.2,0.8\n`);
+  });
+  const first = success(await run({ date: historical, minChange: 0, limit: 1 }));
+  expect(first.nextOffset).toBe(1);
+  expect(first.movers[0]?.cve).toBe('CVE-2024-1001');
+  const second = success(await run({ date: historical, minChange: 0, limit: 1, offset: 1 }));
+  expect(second.movers[0]?.cve).toBe('CVE-2024-1002');
+  expect(request).toHaveBeenCalledTimes(5);
+});
+
+it('accepts empty form values and combines direction, threshold, year and page filters', async () => {
+  files();
+  expect(
+    success(
+      await run({
+        date: '',
+        days: '',
+        year: '',
+        direction: '',
+        minChange: '',
+        limit: '',
+        offset: '',
+      }),
+    ),
+  ).toMatchObject({
+    date,
+    days: 7,
+    minChange: 0.1,
+    limit: 25,
+    direction: 'both',
+    offset: 0,
+    totalCount: 3,
+  });
+  for (const [direction, totalCount] of [
+    ['both', 3],
+    ['up', 1],
+    ['down', 1],
+  ] as const) {
+    const page = success(await run({ date, year: 2024, minChange: 0, direction }));
+    expect(page.totalCount).toBe(totalCount);
+    expect(page.movers.map((row) => row.change)).toEqual(
+      direction === 'both' ? ['0.1', '-0.1', '0'] : [direction === 'up' ? '0.1' : '-0.1'],
+    );
+  }
+  const none = await run({ date, year: 2027, limit: 10001 });
+  expect(success(none)).toMatchObject({
+    movers: [],
+    limit: 10000,
+    totalCount: 0,
+    comparedCount: 0,
+    addedCount: 0,
+    droppedCount: 0,
+  });
+  expect(text(none)).toContain('Requested limit 10001, applied limit 10000');
+  expect(text(none)).toContain('No shared CVEs match');
+});
+
+it('supports split gzip signatures, scientific notation, missing columns and long decimal differences', async () => {
+  const csv = gzipSync('cve,epss,percentile\r\nCVE-2020-1000,4.2e-4,0.012070000000000001\r\n');
+  request
+    .mockReturnValueOnce(
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(csv.subarray(0, 1));
+            controller.enqueue(csv.subarray(1));
+            controller.close();
+          },
+        }),
+      ),
+    )
+    .mockReturnValueOnce(new Response('cve,epss\nCVE-2020-1000,0.00093000000000000005'));
+  const result = await run({ date: '2022-02-03', days: 278, minChange: 0 });
+  const value = success(result);
+  expect(value).toMatchObject({ modelComparison: 'unknown', earlierDate: '2021-05-01' });
+  expect(value).not.toHaveProperty('modelVersion');
+  expect(value.movers).toEqual([
+    {
+      cve: 'CVE-2020-1000',
+      earlierEpss: '0.00093000000000000005',
+      laterEpss: '4.2e-4',
+      laterPercentile: '0.012070000000000001',
+      change: '-0.00051000000000000005',
+    },
+  ]);
+  expect(text(result)).toContain(
+    '| CVE-2020-1000 | 0.00093000000000000005 | 4.2e-4 | -0.00051000000000000005 | unavailable | 0.012070000000000001 |',
+  );
+  expect(text(result)).toContain('unknown');
+});
+
+it.each([403, 404])(
+  'classifies a missing earlier file with HTTP %d and no upstream body',
+  async (status) => {
+    request
+      .mockReturnValueOnce(new Response(`${columns}CVE-2024-1001,0.1,0.3`))
+      .mockReturnValueOnce(new Response('secret upstream content', { status }));
+    const result = await run({ date });
+    failure(result, 'snapshot_unavailable', 'Choose date and days');
+    expect(text(result)).toContain(earlier);
+    expect(JSON.stringify(result)).not.toContain('secret upstream');
+    expect(request).toHaveBeenCalledTimes(2);
+  },
+);
+
+it.each([
+  'cve,epss\nCVE-2024-1001,0.3\nCVE-2024-1002,0.8\nCVE-2024-1001,0.3',
+  'cve,epss\nCVE-2024-1001,1.000000000000000001',
+  'cve,epss\nwrong,0.42',
+  'cve,epss,percentile\nCVE-2024-1001,0.5,',
+  'cve,epss\nCVE-2024-1001,',
+  'cve,epss\n',
+  `${comment(earlier)}cve,epss\nCVE-2024-1001,0.3`,
+  '#invalid\ncve,epss\nCVE-2024-1001,0.3',
+])('rejects inconsistent CSV %s without retrying', async (csv) => {
+  request.mockReturnValueOnce(new Response(csv));
+  failure(await run({ date }), 'upstream_shape', 'Retry the same tool call once');
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it('rejects truncated gzip and a conflicting redirect without caching either', async () => {
+  request
+    .mockReturnValueOnce(new Response(gzipSync('cve,epss\nCVE-2024-1001,0.3').subarray(0, -5)))
+    .mockReturnValueOnce(
+      new Response(null, { status: 302, headers: { location: modelHeaderUrl(earlier) } }),
+    );
+  for (let i = 0; i < 2; i++)
+    failure(await run({ date }), 'upstream_shape', 'Retry the same tool call once');
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it('rejects out-of-range calls before any fetch', async () => {
+  failure(await run({ date, year: 2028 }), 'invalid_year', 'Use an integer CVE year');
+  failure(
+    await run({ date: '2021-04-14', days: 1 }),
+    'invalid_history_range',
+    'Choose a later date',
+  );
+  for (const input of [
+    { date: '2022-02-29' },
+    { days: 366 },
+    { days: 0 },
+    { limit: 0 },
+    { offset: -1 },
+    { direction: 'sideways' },
+    { minChange: 1.1 },
+    { year: 1998 },
+  ]) {
+    expect((await run(input)).structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams },
+    });
+  }
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('shares the dated download with latest callers and leaves survivors running on cancellation', async () => {
+  const first = new AbortController();
+  files();
+  request.mockImplementationOnce(() => {
+    first.abort(new Error('private reason'));
+    return new Response(null, { status: 302, headers: { location: modelHeaderUrl(date) } });
+  });
+  const [cancelled, latest, pinned] = await Promise.all([
+    run({}, first.signal),
+    run({}),
+    run({ date }),
+  ]);
+  expect(cancelled.structuredContent).toMatchObject({
+    error: { code: JsonRpcErrorCode.RequestCancelled },
+  });
+  expect(JSON.stringify(cancelled)).not.toContain('private reason');
+  expect(success(latest).totalCount).toBe(3);
+  expect(success(pinned).totalCount).toBe(3);
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
+it('cancels an unfinished body when the final waiter leaves', async () => {
+  const caller = new AbortController();
+  const started = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  request.mockImplementationOnce(
+    () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(columns));
+          },
+          pull() {
+            started.resolve();
+          },
+          cancel() {
+            finished.resolve();
+          },
+        }),
+      ),
+  );
+  const pending = run({ date }, caller.signal);
+  await started.promise;
+  caller.abort();
+  expect((await pending).structuredContent).toMatchObject({
+    error: { code: JsonRpcErrorCode.RequestCancelled },
+  });
+  await finished.promise;
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it('retries transient responses across the full download and reuses a successful file', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(clock);
+  files()
+    .mockReturnValueOnce(new Response('private upstream', { status: 503 }))
+    .mockReturnValueOnce(
+      new Response('private upstream', { status: 429, headers: { 'retry-after': '1' } }),
+    );
+  const pending = run({ date });
+  await vi.advanceTimersByTimeAsync(4000);
+  const result = await pending;
+  expect(success(result).totalCount).toBe(3);
+  expect(JSON.stringify(result)).not.toContain('private upstream');
+  expect(request).toHaveBeenCalledTimes(4);
+});
+
+it('returns 10000 complete rows and one continuation even with a higher requested limit', async () => {
+  const body = Array.from({ length: 10001 }, (_, i) => `CVE-2024-${10000 + i},0.1`).join('\n');
+  request
+    .mockImplementation(() => new Response(`${comment(date)}cve,epss\n${body}`))
+    .mockReturnValueOnce(new Response(`${comment(date)}cve,epss\n${body}`))
+    .mockReturnValueOnce(new Response(`${comment(earlier)}cve,epss\n${body}`));
+  const result = await run({ date, minChange: 0, limit: 10001 });
+  const value = success(result);
+  expect(value).toMatchObject({
+    modelComparison: 'same',
+    limit: 10000,
+    totalCount: 10001,
+    nextOffset: 10000,
+  });
+  expect(value.movers).toHaveLength(10000);
+  expect(text(result)).toContain('CVE-2024-19999');
+  expect(text(result)).not.toContain('CVE-2024-20000');
+  expect(success(await run({ date, minChange: 0, offset: 10000 })).movers).toMatchObject([
+    { cve: 'CVE-2024-20000', change: '0' },
+  ]);
+});

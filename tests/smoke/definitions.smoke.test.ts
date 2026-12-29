@@ -5,11 +5,12 @@
 import { expect, it } from 'vitest';
 import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 
-it('registers exactly five EPSS tools with structured and formatted output', () => {
+it('registers the EPSS tools with structured and formatted output', () => {
   expect(allToolDefinitions.map((definition) => definition.name)).toEqual([
     'epss_get_scores',
     'epss_get_timeseries',
     'epss_query_threshold',
+    'epss_find_movers',
     'epss_prioritize_cves',
     'epss_list_reference',
   ]);
